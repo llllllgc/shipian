@@ -9,6 +9,7 @@ import '../core/culling.dart';
 import '../core/converter.dart';
 import '../core/photo_preview.dart';
 import 'conversion_dialog.dart';
+import 'culling_dialogs.dart';
 import 'palette.dart';
 import 'photo_viewer.dart';
 import 'workbench.dart';
@@ -30,6 +31,17 @@ class _CullingHomeState extends State<CullingHome> {
   late final archive = widget.legacyController ?? PickerController();
   bool archiveMode = false, archiveLoaded = false;
   bool rawView = false, picking = false;
+  String? referenceSource;
+  PreviewEntry? get reference {
+    final state = model.session;
+    final item = state?.plan.items
+        .where((item) => item.jpg.path == referenceSource)
+        .firstOrNull;
+    if (state == null || item == null) return null;
+    final raw = state.rawFor(item);
+    return PreviewEntry(state.pathFor(rawView && raw != null ? raw : item.jpg));
+  }
+
   String? get currentPath {
     final item = model.current, session = model.session;
     if (item == null || session == null) return null;
@@ -46,7 +58,35 @@ class _CullingHomeState extends State<CullingHome> {
 
   void changed() {
     if (!mounted) return;
+    if (model.busy || reference == null) referenceSource = null;
     setState(() {});
+  }
+
+  void compare() {
+    if (model.busy || picking) return;
+    if (referenceSource != null) {
+      setState(() => referenceSource = null);
+    } else if (model.current != null && model.visible.length > 1) {
+      setState(() => referenceSource = model.current!.jpg.path);
+      browse(1);
+    }
+  }
+
+  void browse(int delta) {
+    if (reference == null) {
+      model.next(delta);
+      return;
+    }
+    final indices = model.visible
+        .where((i) => model.session!.plan.items[i].jpg.path != referenceSource)
+        .toList();
+    if (indices.isEmpty) return;
+    final position = indices.indexOf(model.session!.index);
+    model.select(
+      position < 0
+          ? indices.first
+          : indices[(position + delta).clamp(0, indices.length - 1)],
+    );
   }
 
   @override
@@ -240,32 +280,31 @@ class _CullingHomeState extends State<CullingHome> {
 
   Future<void> sort() async {
     if (!model.canSort) return;
-    final state = model.session!;
-    if (!state.started &&
-        (state.missing > 0 || state.unmatchedRaw.isNotEmpty)) {
-      final yes = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('筛选'),
-          content: Text(
-            '${state.missing} 张 JPG 无对应 RAW，仍整理到 JPG。\n${state.unmatchedRaw.length} 个未配对 RAW 留在原处。',
-            style: const TextStyle(fontSize: 13),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('返回'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('继续筛选'),
-            ),
-          ],
-        ),
-      );
-      if (yes != true) return;
+    setState(() => picking = true);
+    try {
+      final yes = await showCullingPreview(context, model.session!);
+      if (yes == true && mounted) await model.organize();
+    } finally {
+      if (mounted) setState(() => picking = false);
     }
-    await model.organize();
+  }
+
+  Future<void> revert() async {
+    if (!model.canRevert || picking) return;
+    setState(() => picking = true);
+    try {
+      final issues = await model.previewRevert();
+      if (issues == null || !mounted) return;
+      final yes = await showCullingPreview(
+        context,
+        model.session!,
+        undo: true,
+        issues: issues,
+      );
+      if (yes == true && mounted) await model.revertOrganization();
+    } finally {
+      if (mounted) setState(() => picking = false);
+    }
   }
 
   Future<void> openFolder(String name) async {
@@ -285,6 +324,7 @@ class _CullingHomeState extends State<CullingHome> {
   void decide(PickDecision decision) {
     if (!picking && model.visible.contains(model.session?.index)) {
       model.decide(decision);
+      if (model.current?.jpg.path == referenceSource) browse(1);
     }
   }
 
@@ -304,6 +344,10 @@ class _CullingHomeState extends State<CullingHome> {
               'previous',
             ),
             SingleActivator(LogicalKeyboardKey.arrowRight): _CullAction('next'),
+            SingleActivator(LogicalKeyboardKey.keyC): _CullAction('compare'),
+            SingleActivator(LogicalKeyboardKey.escape): _CullAction(
+              'stopCompare',
+            ),
             SingleActivator(LogicalKeyboardKey.keyZ, meta: true): _CullAction(
               'undo',
             ),
@@ -321,9 +365,13 @@ class _CullingHomeState extends State<CullingHome> {
                     case 'reject':
                       decide(PickDecision.reject);
                     case 'previous':
-                      model.next(-1);
+                      browse(-1);
                     case 'next':
-                      model.next(1);
+                      browse(1);
+                    case 'compare':
+                      compare();
+                    case 'stopCompare':
+                      setState(() => referenceSource = null);
                     case 'undo':
                       model.undo();
                   }
@@ -344,11 +392,24 @@ class _CullingHomeState extends State<CullingHome> {
     final reject = state?.count(PickDecision.reject) ?? 0;
     final total = state?.plan.items.length ?? 0;
     final raw = item == null ? null : state!.rawFor(item);
+    final referenceEntry = reference;
     return WorkspaceFrame(
       mode: WorkspaceMode.culling,
       onSwitch: enabled ? () => tool('archive') : null,
       title: state == null ? '选片整理' : p.basename(state.root),
       toolbar: [
+        if (referenceEntry != null && model.canDecide) ...[
+          TextButton.icon(
+            onPressed: enabled ? () => decide(PickDecision.keep) : null,
+            icon: const Icon(Icons.check, size: 17),
+            label: const Text('保留'),
+          ),
+          TextButton.icon(
+            onPressed: enabled ? () => decide(PickDecision.reject) : null,
+            icon: const Icon(Icons.close, size: 17),
+            label: const Text('不要'),
+          ),
+        ],
         if (state != null)
           Text(
             '已处理 ${state.processed} / $total',
@@ -419,7 +480,7 @@ class _CullingHomeState extends State<CullingHome> {
                 ? const Center(child: CircularProgressIndicator())
                 : WorkspaceEmpty(
                     title: '打开照片文件夹',
-                    hint: '选择存放 JPG 和 RAW 的文件夹，开始逐张选片。',
+                    hint: '选择存放 JPG / RAW 的文件夹，开始逐张选片。',
                     action: FilledButton.icon(
                       onPressed: enabled ? chooseSource : null,
                       icon: const Icon(Icons.folder_open_outlined, size: 16),
@@ -444,8 +505,16 @@ class _CullingHomeState extends State<CullingHome> {
                               child: PhotoStage(
                                 entry: PreviewEntry(currentPath!),
                                 service: previews,
-                                showingRaw: rawView && raw != null,
-                                onFormat: raw == null
+                                reference: referenceEntry,
+                                onCompare:
+                                    enabled &&
+                                        (referenceEntry != null ||
+                                            visible.length > 1)
+                                    ? compare
+                                    : null,
+                                showingRaw:
+                                    state.rawOnly || (rawView && raw != null),
+                                onFormat: raw == null || state.rawOnly
                                     ? null
                                     : (value) =>
                                           setState(() => rawView = value),
@@ -479,7 +548,7 @@ class _CullingHomeState extends State<CullingHome> {
                           ],
                         ),
                 ),
-                if (position >= 0) ...[
+                if (position >= 0 && referenceEntry == null) ...[
                   const VerticalDivider(width: 1),
                   SizedBox(
                     width: MediaQuery.sizeOf(context).width < 1150 ? 204 : 244,
@@ -558,59 +627,62 @@ class _CullingHomeState extends State<CullingHome> {
                 label: const Text('撤销'),
               ),
             ],
-            const SizedBox(height: 18),
-            Text(
-              '对应 RAW',
-              style: const TextStyle(fontSize: 12, color: Palette.muted),
-            ),
-            const SizedBox(height: 8),
-            if (item.candidates.length > 1)
-              DropdownButton<String>(
-                isExpanded: true,
-                value: state.skippedRaw.contains(item.jpg.path)
-                    ? ''
-                    : item.raw?.path,
-                hint: const Text('选择 RAW', style: TextStyle(fontSize: 12)),
-                items: [
-                  for (final raw in item.candidates)
-                    DropdownMenuItem(
-                      value: raw.path,
-                      child: Text(
-                        raw.relativePath,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
-                  const DropdownMenuItem(
-                    value: '',
-                    child: Text('仅整理 JPG', style: TextStyle(fontSize: 12)),
-                  ),
-                ],
-                onChanged: model.canDecide
-                    ? (value) => model.chooseRaw(value == '' ? null : value)
-                    : null,
-              )
-            else
+            if (!state.rawOnly) ...[
+              const SizedBox(height: 18),
               Text(
-                item.raw?.relativePath ?? '未找到',
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: item.raw == null ? Palette.amber : Palette.ink,
-                ),
+                '对应 RAW',
+                style: const TextStyle(fontSize: 12, color: Palette.muted),
               ),
-            if (state.conflicts + state.missing + state.unmatchedRaw.length > 0)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton(
-                  onPressed: issues,
-                  child: Text(
-                    '匹配异常 ${state.conflicts + state.missing + state.unmatchedRaw.length}',
-                    style: const TextStyle(fontSize: 12),
+              const SizedBox(height: 8),
+              if (item.candidates.length > 1)
+                DropdownButton<String>(
+                  isExpanded: true,
+                  value: state.skippedRaw.contains(item.jpg.path)
+                      ? ''
+                      : item.raw?.path,
+                  hint: const Text('选择 RAW', style: TextStyle(fontSize: 12)),
+                  items: [
+                    for (final raw in item.candidates)
+                      DropdownMenuItem(
+                        value: raw.path,
+                        child: Text(
+                          raw.relativePath,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    const DropdownMenuItem(
+                      value: '',
+                      child: Text('仅整理 JPG', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                  onChanged: model.canDecide
+                      ? (value) => model.chooseRaw(value == '' ? null : value)
+                      : null,
+                )
+              else
+                Text(
+                  item.raw?.relativePath ?? '未找到',
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: item.raw == null ? Palette.amber : Palette.ink,
                   ),
                 ),
-              ),
+              if (state.conflicts + state.missing + state.unmatchedRaw.length >
+                  0)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: issues,
+                    child: Text(
+                      '匹配异常 ${state.conflicts + state.missing + state.unmatchedRaw.length}',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+            ],
             const Spacer(),
             if (model.busy) ...[
               LinearProgressIndicator(
@@ -618,28 +690,36 @@ class _CullingHomeState extends State<CullingHome> {
               ),
               const SizedBox(height: 10),
               Text(
-                model.sorting
+                model.reverting
+                    ? '撤回 ${model.completed} / ${model.total}'
+                    : model.sorting
                     ? '整理 ${model.completed} / ${model.total}'
                     : '读取中…',
                 style: const TextStyle(fontSize: 12),
               ),
               TextButton(onPressed: model.cancel, child: const Text('取消')),
-            ] else if (state.finished) ...[
-              for (final folder in [
-                pickedRawFolder,
-                rejectedRawFolder,
-                allJpgFolder,
-              ])
+            ] else if (state.undoing)
+              FilledButton(
+                onPressed: model.canRevert && !picking ? revert : null,
+                child: const Text('继续撤回'),
+              )
+            else if (state.finished) ...[
+              for (final folder in state.folders)
                 TextButton.icon(
                   onPressed: () => openFolder(folder),
                   icon: const Icon(Icons.folder_open_outlined, size: 17),
                   label: Text(folder),
                 ),
+              TextButton.icon(
+                onPressed: model.canRevert && !picking ? revert : null,
+                icon: const Icon(Icons.undo, size: 17),
+                label: const Text('撤回本次整理'),
+              ),
             ] else
               FilledButton.icon(
                 onPressed: model.canSort && !picking ? sort : null,
                 icon: const Icon(Icons.folder_copy_outlined, size: 18),
-                label: Text(state.started ? '继续筛选' : '筛选'),
+                label: Text(state.started ? '继续整理' : '整理文件'),
               ),
           ],
         ),

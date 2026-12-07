@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import '../core/photo_preview.dart';
 import 'palette.dart';
+import 'photo_inspection.dart';
 import 'photo_viewer.dart';
 
 /// The viewing surface is shared by both workflows. Changing files always fits
@@ -14,12 +15,16 @@ class PhotoStage extends StatefulWidget {
     required this.showingRaw,
     required this.onFormat,
     required this.onExpand,
+    this.reference,
+    this.onCompare,
   });
   final PreviewEntry entry;
   final PhotoPreviewService service;
   final bool showingRaw;
   final ValueChanged<bool>? onFormat;
   final VoidCallback? onExpand;
+  final PreviewEntry? reference;
+  final VoidCallback? onCompare;
   @override
   State<PhotoStage> createState() => _PhotoStageState();
 }
@@ -29,10 +34,52 @@ class _PhotoStageState extends State<PhotoStage> {
   @override
   void didUpdateWidget(PhotoStage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.entry.path != oldWidget.entry.path) {
+    if (widget.reference?.path != oldWidget.reference?.path ||
+        (widget.reference == null &&
+            widget.entry.path != oldWidget.entry.path)) {
       transform.value = Matrix4.identity();
     }
   }
+
+  Widget surface(PreviewEntry entry, Size viewport) => ClipRect(
+    child: GestureDetector(
+      onDoubleTap: () =>
+          zoom(transform.value.getMaxScaleOnAxis() > 1 ? 1 : 2, viewport),
+      child: PhotoInspection(
+        entry: entry,
+        service: widget.service,
+        transform: transform,
+        child: InteractiveViewer(
+          transformationController: transform,
+          minScale: 1,
+          maxScale: 8,
+          trackpadScrollCausesScale: true,
+          child: PhotoPreview(entry: entry, service: widget.service),
+        ),
+      ),
+    ),
+  );
+
+  Widget comparisonPane(String role, PreviewEntry entry, Size viewport) =>
+      Expanded(
+        child: Column(
+          children: [
+            Container(
+              height: 28,
+              width: double.infinity,
+              color: Palette.canvas,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              child: Text(
+                '$role · ${entry.name}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white70, fontSize: 11),
+              ),
+            ),
+            Expanded(child: surface(entry, viewport)),
+          ],
+        ),
+      );
 
   @override
   void dispose() {
@@ -55,28 +102,23 @@ class _PhotoStageState extends State<PhotoStage> {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, bounds) {
-      final viewport = Size(bounds.maxWidth, bounds.maxHeight - 44);
+      final comparing = widget.reference != null;
+      final viewport = Size(
+        comparing ? (bounds.maxWidth - 1) / 2 : bounds.maxWidth,
+        bounds.maxHeight - 44 - (comparing ? 28 : 0),
+      );
       return Column(
         children: [
           Expanded(
-            child: ClipRect(
-              child: GestureDetector(
-                onDoubleTap: () => zoom(
-                  transform.value.getMaxScaleOnAxis() > 1 ? 1 : 2,
-                  viewport,
-                ),
-                child: InteractiveViewer(
-                  transformationController: transform,
-                  minScale: 1,
-                  maxScale: 8,
-                  trackpadScrollCausesScale: true,
-                  child: PhotoPreview(
-                    entry: widget.entry,
-                    service: widget.service,
-                  ),
-                ),
-              ),
-            ),
+            child: comparing
+                ? Row(
+                    children: [
+                      comparisonPane('参考', widget.reference!, viewport),
+                      const VerticalDivider(width: 1),
+                      comparisonPane('当前', widget.entry, viewport),
+                    ],
+                  )
+                : surface(widget.entry, viewport),
           ),
           Container(
             height: 44,
@@ -110,6 +152,16 @@ class _PhotoStageState extends State<PhotoStage> {
                     },
                   ),
                 const SizedBox(width: 12),
+                if (widget.onCompare != null)
+                  IconButton(
+                    tooltip: comparing ? '结束对比（Esc）' : '并排对比（C）',
+                    onPressed: widget.onCompare,
+                    icon: Icon(
+                      comparing
+                          ? Icons.close_fullscreen
+                          : Icons.compare_outlined,
+                    ),
+                  ),
                 IconButton(
                   tooltip: '缩小',
                   onPressed: () =>

@@ -69,10 +69,11 @@ Future<List<PreviewEntry>> scanPreviewFolder(
 }
 
 class _PreviewJob {
-  _PreviewJob(this.entry, this.token, this.thumbnail);
+  _PreviewJob(this.entry, this.token, this.thumbnail, this.fullResolution);
   final PreviewEntry entry;
   final CancellationToken token;
   final bool thumbnail;
+  final bool fullResolution;
   final done = Completer<File>();
 }
 
@@ -80,10 +81,13 @@ class PhotoPreviewService {
   PhotoPreviewService({
     this.cacheDirectory,
     RawDecoder? decoder,
+    RawDecoder? detailDecoder,
     this.maxCacheBytes = 128 * 1024 * 1024,
-  }) : decoder = decoder ?? NativeRawDecoder(preview: true);
+  }) : decoder = decoder ?? NativeRawDecoder(preview: true),
+       detailDecoder = detailDecoder ?? NativeRawDecoder();
   final Directory? cacheDirectory;
   final RawDecoder decoder;
+  final RawDecoder detailDecoder;
   final int maxCacheBytes;
   final _jobs = Queue<_PreviewJob>();
   _PreviewJob? _active;
@@ -95,10 +99,11 @@ class PhotoPreviewService {
     PreviewEntry entry,
     CancellationToken token, {
     bool thumbnail = false,
+    bool fullResolution = false,
   }) {
     if (_closed) return Future.error(TaskCancelled());
     if (!entry.isRaw) return _raster(entry.path, token);
-    final job = _PreviewJob(entry, token, thumbnail);
+    final job = _PreviewJob(entry, token, thumbnail, fullResolution);
     _jobs.add(job);
     if (!_working) {
       _working = true;
@@ -129,7 +134,13 @@ class PhotoPreviewService {
         try {
           job.token.check();
           if (_closed) throw TaskCancelled();
-          job.done.complete(await _raw(job.entry, job.token));
+          job.done.complete(
+            await _raw(
+              job.entry,
+              job.token,
+              fullResolution: job.fullResolution,
+            ),
+          );
         } catch (error, trace) {
           job.done.completeError(error, trace);
         } finally {
@@ -154,10 +165,12 @@ class PhotoPreviewService {
           p.basename(entity.path).startsWith('.raw-preview-') &&
           DateTime.now().difference((await entity.stat()).modified) >
               const Duration(hours: 1)) {
-        final partial = File(p.join(entity.path, 'preview.jpg'));
-        if (await FileSystemEntity.type(partial.path, followLinks: false) ==
-            FileSystemEntityType.file) {
-          await partial.delete();
+        for (final name in ['preview.jpg', 'preview.png']) {
+          final partial = File(p.join(entity.path, name));
+          if (await FileSystemEntity.type(partial.path, followLinks: false) ==
+              FileSystemEntityType.file) {
+            await partial.delete();
+          }
         }
         if (await entity.list(followLinks: false).isEmpty) {
           await entity.delete();
@@ -167,20 +180,26 @@ class PhotoPreviewService {
     return cache;
   })();
 
-  Future<File> _raw(PreviewEntry entry, CancellationToken token) async {
+  Future<File> _raw(
+    PreviewEntry entry,
+    CancellationToken token, {
+    required bool fullResolution,
+  }) async {
     final source = await _raster(entry.path, token);
     final real = await source.resolveSymbolicLinks();
     final stat = await source.stat();
+    final version = fullResolution ? 'raw-detail-v1' : 'raw-preview-v1';
+    final format = fullResolution ? ImageFormat.png : ImageFormat.jpg;
     final key = sha256
         .convert(
           utf8.encode(
-            'raw-preview-v1|$real|${stat.size}|${stat.modified.microsecondsSinceEpoch}',
+            '$version|$real|${stat.size}|${stat.modified.microsecondsSinceEpoch}',
           ),
         )
         .toString();
     final cache = await _cacheRoot();
-    final file = File(p.join(cache.path, '$key.jpg'));
-    if (await _validJpeg(file)) {
+    final file = File(p.join(cache.path, '$key.${format.name}'));
+    if (await _validImage(file, format)) {
       await file.setLastModified(DateTime.now());
       token.check();
       return file;
@@ -192,12 +211,12 @@ class PhotoPreviewService {
     }
     final temporary = await cache.createTemp('.raw-preview-');
     try {
-      final staged = File(p.join(temporary.path, 'preview.jpg'));
-      await decoder.decode(
+      final staged = File(p.join(temporary.path, 'preview.${format.name}'));
+      await (fullResolution ? detailDecoder : decoder).decode(
         input: real,
         output: staged.path,
-        format: ImageFormat.jpg,
-        quality: 88,
+        format: format,
+        quality: fullResolution ? 100 : 88,
         token: token,
       );
       token.check();
@@ -207,7 +226,9 @@ class PhotoPreviewService {
           await source.resolveSymbolicLinks() != real) {
         throw const FormatException('图片已变化，请重新打开');
       }
-      if (!await _validJpeg(staged)) throw const FormatException('无法生成 RAW 预览');
+      if (!await _validImage(staged, format)) {
+        throw const FormatException('无法生成 RAW 预览');
+      }
       commitWithoutReplacing(staged.path, file.path);
       await _prune(cache, keep: file.path);
       return file;
@@ -216,7 +237,7 @@ class PhotoPreviewService {
     }
   }
 
-  Future<bool> _validJpeg(File file) async {
+  Future<bool> _validImage(File file, ImageFormat format) async {
     if (await FileSystemEntity.type(file.path, followLinks: false) !=
         FileSystemEntityType.file) {
       return false;
@@ -224,6 +245,10 @@ class PhotoPreviewService {
     final handle = await file.open();
     try {
       if (await handle.length() < 16) return false;
+      if (format == ImageFormat.png) {
+        final header = await handle.read(8);
+        return base64Encode(header) == 'iVBORw0KGgo=';
+      }
       final head = await handle.read(2);
       await handle.setPosition((await handle.length()) - 2);
       final tail = await handle.read(2);
@@ -240,7 +265,9 @@ class PhotoPreviewService {
     final files = <(File, FileStat)>[];
     await for (final entity in cache.list(followLinks: false)) {
       if (entity is File &&
-          RegExp(r'^[a-f0-9]{64}\.jpg$').hasMatch(p.basename(entity.path))) {
+          RegExp(
+            r'^[a-f0-9]{64}\.(jpg|png)$',
+          ).hasMatch(p.basename(entity.path))) {
         files.add((entity, await entity.stat()));
       }
     }
@@ -267,7 +294,9 @@ class PhotoPreviewService {
     final root = await _cacheRoot();
     await for (final entity in root.list(followLinks: false)) {
       if (entity is File &&
-          RegExp(r'^[a-f0-9]{64}\.jpg$').hasMatch(p.basename(entity.path))) {
+          RegExp(
+            r'^[a-f0-9]{64}\.(jpg|png)$',
+          ).hasMatch(p.basename(entity.path))) {
         await entity.delete();
       }
     }

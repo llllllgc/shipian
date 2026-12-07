@@ -20,7 +20,7 @@ class CullingController extends ChangeNotifier {
   Future<void>? _operation;
   Future<void> Function()? closePreviews;
   final _undo = <(String, PickDecision?, int)>[];
-  bool busy = false, sorting = false, _disposed = false;
+  bool busy = false, sorting = false, reverting = false, _disposed = false;
   String? error, bookmark;
   String filter = '全部';
   int completed = 0, total = 0;
@@ -43,9 +43,12 @@ class CullingController extends ChangeNotifier {
   bool get canSort =>
       !busy &&
       session != null &&
+      !session!.undoing &&
       !session!.finished &&
       session!.processed == session!.plan.items.length &&
       session!.conflicts == 0;
+  bool get canRevert =>
+      !busy && session != null && (session!.finished || session!.undoing);
   MatchItem? get current =>
       session == null ? null : session!.plan.items[session!.index];
   List<int> get visible => session == null
@@ -118,6 +121,7 @@ class CullingController extends ChangeNotifier {
     await _run(false, (token) async {
       final old = session!;
       final next = await scanCullingFolder(old.root, token);
+      next.batchId = old.batchId;
       for (var i = 0; i < next.plan.items.length; i++) {
         final item = next.plan.items[i];
         final previous = old.plan.items
@@ -219,6 +223,7 @@ class CullingController extends ChangeNotifier {
 
   void chooseRaw(String? path) {
     if (!canDecide || current == null) return;
+    if (session!.rawOnly) return;
     final state = session!, item = current!;
     if (path == null) {
       state.skippedRaw.add(item.jpg.path);
@@ -260,6 +265,35 @@ class CullingController extends ChangeNotifier {
     _token?.cancelled = true;
   }
 
+  Future<Map<String, String>?> previewRevert() async {
+    if (!canRevert) return null;
+    Map<String, String>? issues;
+    await _run(false, (token) async {
+      issues = await CullingOrganizer().undoIssues(session!, token);
+    });
+    return issues;
+  }
+
+  Future<void> revertOrganization() async {
+    if (!canRevert) return;
+    await _run(true, (token) async {
+      await closePreviews?.call();
+      await saveNow();
+      await CullingOrganizer().undo(
+        session!,
+        _store!,
+        token,
+        onProgress: (done, count, file) {
+          completed = done;
+          total = count;
+          currentFile = file;
+          _emit();
+        },
+      );
+      _undo.clear();
+    }, undoing: true);
+  }
+
   void _scheduleSave() {
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 100), () {
@@ -293,13 +327,15 @@ class CullingController extends ChangeNotifier {
 
   Future<void> _run(
     bool moving,
-    Future<void> Function(CancellationToken) action,
-  ) async {
+    Future<void> Function(CancellationToken) action, {
+    bool undoing = false,
+  }) async {
     final done = Completer<void>();
     _operation = done.future;
     final token = _token = CancellationToken();
     busy = true;
     sorting = moving;
+    reverting = undoing;
     error = null;
     completed = 0;
     total = 0;
@@ -313,6 +349,7 @@ class CullingController extends ChangeNotifier {
     } finally {
       busy = false;
       sorting = false;
+      reverting = false;
       _token = null;
       _operation = null;
       done.complete();

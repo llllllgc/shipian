@@ -59,15 +59,26 @@ class CullingSession {
     this.index = 0,
     this.started = false,
     this.finished = false,
+    this.rawOnly = false,
+    this.undoing = false,
+    this.batchId,
   }) : decisions = decisions ?? {},
        skippedRaw = skippedRaw ?? {};
   MatchPlan plan;
   final List<PhotoFile> raws;
+  // RAW-only sessions use the plan's primary file field for each RAW itself.
+  final bool rawOnly;
+  String? batchId;
   final Map<String, PickDecision> decisions;
   final Set<String> skippedRaw;
   final Map<String, CullMove> moved = {};
   int index;
-  bool started, finished;
+  bool started, finished, undoing;
+  List<String> get folders => [
+    pickedRawFolder,
+    rejectedRawFolder,
+    if (!rawOnly) allJpgFolder,
+  ];
   String get root => plan.jpgRoot;
   int get processed => decisions.length;
   int count(PickDecision decision) =>
@@ -98,6 +109,20 @@ class CullingSession {
       : p.join(root, moved[file.path]!.destination);
 
   List<CullMove> get moves {
+    if (rawOnly) {
+      return [
+        for (final raw in raws)
+          CullMove(
+            raw,
+            p.join(
+              decisions[raw.path] == PickDecision.keep
+                  ? pickedRawFolder
+                  : rejectedRawFolder,
+              _mediaRelative(raw.relativePath),
+            ),
+          ),
+      ];
+    }
     final chosen = <String, bool>{};
     for (final item in plan.items) {
       final raw = rawFor(item);
@@ -134,6 +159,9 @@ class CullingSession {
     'index': index,
     'started': started,
     'finished': finished,
+    'rawOnly': rawOnly,
+    'undoing': undoing,
+    'batchId': batchId,
   };
   factory CullingSession.fromJson(Object? value, String root) {
     final j = jsonMap(value);
@@ -149,6 +177,9 @@ class CullingSession {
       index: j['index'] as int,
       started: j['started'] as bool,
       finished: j['finished'] as bool,
+      rawOnly: j['rawOnly'] as bool? ?? false,
+      undoing: j['undoing'] as bool? ?? false,
+      batchId: j['batchId'] as String?,
     );
     session.validate(root);
     return session;
@@ -177,10 +208,9 @@ class CullingSession {
       rawPaths[raw.path] = raw;
     }
     for (final item in plan.items) {
-      if (!{
-            '.jpg',
-            '.jpeg',
-          }.contains(p.extension(item.jpg.path).toLowerCase()) ||
+      if (!(rawOnly ? rawExtensions : {'.jpg', '.jpeg'}).contains(
+            p.extension(item.jpg.path).toLowerCase(),
+          ) ||
           !jpgPaths.add(item.jpg.path)) {
         throw const FormatException('JPG 记录无效');
       }
@@ -190,8 +220,21 @@ class CullingSession {
           throw const FormatException('RAW 候选记录无效');
         }
       }
+      if (rawOnly &&
+          (item.candidates.length != 1 ||
+              item.raw?.path != item.jpg.path ||
+              rawPaths[item.jpg.path]?.size != item.jpg.size ||
+              rawPaths[item.jpg.path]?.modifiedMicros !=
+                  item.jpg.modifiedMicros)) {
+        throw const FormatException('RAW 选片记录无效');
+      }
     }
-    if (decisions.keys.any((key) => !jpgPaths.contains(key)) ||
+    if ((rawOnly &&
+            (skippedRaw.isNotEmpty || jpgPaths.length != raws.length)) ||
+        (undoing && !started) ||
+        (batchId != null &&
+            !RegExp(r'^[a-z0-9_-]{1,100}$').hasMatch(batchId!)) ||
+        decisions.keys.any((key) => !jpgPaths.contains(key)) ||
         skippedRaw.any((key) => !jpgPaths.contains(key)) ||
         index < 0 ||
         index >= plan.items.length ||
@@ -234,7 +277,9 @@ Future<CullingSession> scanCullingFolder(
       (jpg ? jpgs : raws).add(file);
     }
   }
-  if (jpgs.isEmpty) throw const FormatException('源文件夹中没有 JPG / JPEG');
+  if (jpgs.isEmpty && raws.isEmpty) {
+    throw const FormatException('源文件夹中没有 JPG / JPEG 或 RAW');
+  }
   jpgs.sort((a, b) => a.relativePath.compareTo(b.relativePath));
   raws.sort((a, b) => a.relativePath.compareTo(b.relativePath));
   final byName = <String, List<PhotoFile>>{};
@@ -242,7 +287,12 @@ Future<CullingSession> scanCullingFolder(
     byName.putIfAbsent(nameKey(raw.path), () => []).add(raw);
   }
   final items = <MatchItem>[];
-  for (final jpg in jpgs) {
+  final rawOnly = jpgs.isEmpty;
+  for (final jpg in rawOnly ? raws : jpgs) {
+    if (rawOnly) {
+      items.add(MatchItem(jpg: jpg, candidates: [jpg]));
+      continue;
+    }
     final candidates = byName[nameKey(jpg.path)] ?? [];
     final parent = _pathKey(p.dirname(_mediaRelative(jpg.relativePath)));
     final local = candidates
@@ -263,6 +313,7 @@ Future<CullingSession> scanCullingFolder(
       rawCount: raws.length,
     ),
     raws: raws,
+    rawOnly: rawOnly,
   );
 }
 
@@ -355,19 +406,19 @@ class CullingStore {
     }
   }
 
-  Future<void> append(String event, CullMove move) async {
+  Future<void> append(String event, CullMove move, {String? batchId}) async {
     if (await FileSystemEntity.type(journal.path, followLinks: false) ==
         FileSystemEntityType.link) {
       throw const FormatException('整理记录不能是链接');
     }
     await journal.writeAsString(
-      '${jsonEncode({'event': event, ...move.toJson()})}\n',
+      '${jsonEncode({'event': event, 'batchId': batchId, ...move.toJson()})}\n',
       mode: FileMode.append,
       flush: true,
     );
   }
 
-  Future<List<CullMove>> readMoves() async {
+  Future<List<(String, CullMove)>> readMoves(String? batchId) async {
     if (!await journal.exists()) return [];
     if (await FileSystemEntity.type(journal.path, followLinks: false) !=
         FileSystemEntityType.file) {
@@ -384,17 +435,23 @@ class CullingStore {
         await file.close();
       }
     }
-    final result = <String, CullMove>{};
+    final result = <String, (String, CullMove)>{};
     for (final line in const LineSplitter().convert(
       utf8.decode(bytes.sublist(0, end)),
     )) {
       if (line.trim().isEmpty) continue;
       final json = jsonMap(jsonDecode(line));
-      if (json['event'] != 'prepared' && json['event'] != 'moved') {
+      if (!{
+        'prepared',
+        'moved',
+        'undoPrepared',
+        'restored',
+      }.contains(json['event'])) {
         throw const FormatException('整理事件无效');
       }
+      if (json['batchId'] != batchId) continue;
       final move = CullMove.fromJson(json);
-      result[move.source.path] = move;
+      result[move.source.path] = (json['event'] as String, move);
     }
     return result.values.toList();
   }
@@ -415,7 +472,8 @@ class CullingOrganizer {
     CancellationToken token,
   ) async {
     final expected = {for (final move in session.moves) move.source.path: move};
-    final recorded = await store.readMoves();
+    final recorded = await store.readMoves(session.batchId);
+    session.moved.clear();
     if (!session.started && recorded.isNotEmpty) {
       if (session.processed != session.plan.items.length ||
           session.conflicts > 0) {
@@ -425,7 +483,7 @@ class CullingOrganizer {
       // journal still has to match every planned path and checksum below.
       session.started = true;
     }
-    for (final move in recorded) {
+    for (final (event, move) in recorded) {
       token.check();
       final original = expected[move.source.path];
       if (original == null ||
@@ -437,6 +495,9 @@ class CullingOrganizer {
       }
       validatePhoto(move.source, session.root);
       validateRelative(move.destination);
+      if (event == 'undoPrepared' || event == 'restored') {
+        session.undoing = true;
+      }
       final target = p.join(session.root, move.destination);
       await _parent(session.root, p.dirname(move.destination), create: false);
       final sourceType = await FileSystemEntity.type(
@@ -462,12 +523,16 @@ class CullingOrganizer {
         throw FileSystemException('整理记录无法核对，请检查源文件和目标文件', move.source.path);
       }
     }
-    if (session.started) {
-      session.finished = session.moves.every(
-        (m) =>
-            p.equals(m.source.path, p.join(session.root, m.destination)) ||
-            session.moved.containsKey(m.source.path),
-      );
+    if (session.undoing && session.moved.isEmpty) {
+      _finishUndo(session);
+    } else if (session.started) {
+      session.finished =
+          session.moves.every(
+            (m) =>
+                p.equals(m.source.path, p.join(session.root, m.destination)) ||
+                session.moved.containsKey(m.source.path),
+          ) &&
+          !session.undoing;
     }
   }
 
@@ -478,11 +543,13 @@ class CullingOrganizer {
     void Function(int, int, String)? onProgress,
   }) async {
     session.validate(session.root);
+    if (session.undoing) throw const FormatException('请先继续撤回本次整理');
     if (session.processed != session.plan.items.length ||
         session.conflicts > 0) {
-      throw const FormatException('请先处理全部 JPG 和 RAW 重名候选');
+      throw const FormatException('请先处理全部照片和 RAW 重名候选');
     }
     await recover(session, store, token);
+    if (session.undoing) throw const FormatException('请先继续撤回本次整理');
     final moves = session.moves;
     final targets = <String>{};
     // Check the whole batch before the first media file is moved.
@@ -504,7 +571,7 @@ class CullingOrganizer {
     }
     session.started = true;
     await store.save(session);
-    for (final folder in [pickedRawFolder, rejectedRawFolder, allJpgFolder]) {
+    for (final folder in session.folders) {
       await _parent(session.root, folder, create: true);
     }
     var done = 0;
@@ -520,15 +587,112 @@ class CullingOrganizer {
         await _parent(session.root, p.dirname(move.destination), create: true);
         token.check();
         final receipt = CullMove(move.source, move.destination, sha256: digest);
-        await store.append('prepared', receipt);
+        await store.append('prepared', receipt, batchId: session.batchId);
         commitWithoutReplacing(move.source.path, target);
         session.moved[move.source.path] = receipt;
-        await store.append('moved', receipt);
+        await store.append('moved', receipt, batchId: session.batchId);
       }
       onProgress?.call(++done, moves.length, move.source.relativePath);
     }
     session.finished = true;
     await store.save(session);
+  }
+
+  Future<Map<String, String>> undoIssues(
+    CullingSession session,
+    CancellationToken token,
+  ) async {
+    final issues = <String, String>{};
+    for (final move in session.moved.values) {
+      token.check();
+      try {
+        await _checkUndo(session.root, move, token);
+      } on TaskCancelled {
+        rethrow;
+      } catch (error) {
+        issues[move.source.relativePath] = '$error';
+      }
+    }
+    return issues;
+  }
+
+  Future<void> _checkUndo(
+    String root,
+    CullMove move,
+    CancellationToken token,
+  ) async {
+    await _parent(root, p.dirname(move.source.relativePath), create: false);
+    await _parent(root, p.dirname(move.destination), create: false);
+    if (await FileSystemEntity.type(move.source.path, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      throw FileSystemException('原位置已被占用', move.source.path);
+    }
+    final target = PhotoFile(
+      path: p.join(root, move.destination),
+      relativePath: move.destination,
+      size: move.source.size,
+      modifiedMicros: move.source.modifiedMicros,
+    );
+    await checkSnapshot(target, root);
+    if (await hashFile(File(target.path), token) != move.sha256) {
+      throw FileSystemException('整理后的文件内容已变化', target.path);
+    }
+    await checkSnapshot(target, root);
+  }
+
+  Future<void> undo(
+    CullingSession session,
+    CullingStore store,
+    CancellationToken token, {
+    void Function(int, int, String)? onProgress,
+  }) async {
+    session.validate(session.root);
+    if (!session.finished && !session.undoing) {
+      throw const FormatException('请先完成整理');
+    }
+    final issues = await undoIssues(session, token);
+    if (issues.isNotEmpty) {
+      throw FileSystemException('撤回前核对失败：${issues.values.first}');
+    }
+    await recover(session, store, token);
+    if (!session.started) {
+      await store.save(session);
+      return;
+    }
+    session.undoing = true;
+    session.finished = false;
+    await store.save(session);
+    final moves = session.moved.values.toList().reversed.toList();
+    var done = 0;
+    for (final move in moves) {
+      token.check();
+      onProgress?.call(done, moves.length, move.source.relativePath);
+      await _checkUndo(session.root, move, token);
+      await _parent(
+        session.root,
+        p.dirname(move.source.relativePath),
+        create: true,
+      );
+      token.check();
+      await store.append('undoPrepared', move, batchId: session.batchId);
+      commitWithoutReplacing(
+        p.join(session.root, move.destination),
+        move.source.path,
+      );
+      session.moved.remove(move.source.path);
+      await store.append('restored', move, batchId: session.batchId);
+      onProgress?.call(++done, moves.length, move.source.relativePath);
+    }
+    _finishUndo(session);
+    await store.save(session);
+  }
+
+  void _finishUndo(CullingSession session) {
+    session.started = false;
+    session.finished = false;
+    session.undoing = false;
+    session.moved.clear();
+    session.batchId = taskId();
   }
 
   Future<void> _parent(

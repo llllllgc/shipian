@@ -1,7 +1,7 @@
 name: raw_jpg_picker
-description: 拾片 — 从混合目录看图选片，原地整理 JPG / RAW。
+description: 拾片 — JPG / RAW 选片、并排对比与原地整理。
 publish_to: none
-version: 0.5.1+7
+version: 0.6.0+8
 
 environment:
   sdk: ^3.10.0

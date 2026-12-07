@@ -1,0 +1,148 @@
+name: Release desktop packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      needed: ${{ steps.version.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --json isDraft --jq .isDraft > "$RUNNER_TEMP/is-draft"; then
+            echo "needed=$(cat "$RUNNER_TEMP/is-draft")" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  macos:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Flutter 3.47.8
+        run: |
+          git clone --quiet --depth 1 --branch 3.47.8 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Build and test
+        run: zsh tool/build_macos.sh
+      - name: Verify the packaged app and version
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cp dist/ShiPian-macOS.zip "dist/Shipian-$VERSION-macOS.zip"
+          ditto -x -k "dist/Shipian-$VERSION-macOS.zip" "$RUNNER_TEMP/shipian-check"
+          bundle="$RUNNER_TEMP/shipian-check/拾片.app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = "$VERSION"
+          test -f "$bundle/Contents/Resources/LICENSE"
+          test -f "$bundle/Contents/Resources/ThirdParty/LibRaw-0.22.2/LICENSE.CDDL"
+          test -x "$bundle/Contents/Helpers/shipian_raw_converter"
+          codesign --verify --deep --strict "$bundle"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shipian-${{ needs.prepare.outputs.version }}-macOS
+          path: dist/Shipian-${{ needs.prepare.outputs.version }}-macOS.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Flutter 3.47.8
+        shell: pwsh
+        run: |
+          git config --global core.longpaths true
+          $sdk = Join-Path $env:RUNNER_TEMP 'flutter'
+          git clone --quiet --depth 1 --branch 3.47.8 https://github.com/flutter/flutter.git $sdk
+          if ($LASTEXITCODE) { throw 'Flutter SDK checkout failed' }
+          "$sdk\bin" >> $env:GITHUB_PATH
+      - name: Build and test
+        shell: pwsh
+        run: ./tool/build_windows.ps1
+      - name: Verify the extracted bundle and RAW conversion
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $zip = "dist/Shipian-$env:VERSION-Windows-x64.zip"
+          Copy-Item dist/ShiPian-Windows-x64.zip $zip
+          $bundle = "$env:RUNNER_TEMP/shipian-check"
+          Expand-Archive $zip $bundle
+          foreach ($item in 'raw_jpg_picker.exe','shipian_raw_converter.exe','flutter_windows.dll','vcruntime140.dll','data/app.so','data/icudtl.dat','data/flutter_assets','data/ThirdParty/LibRaw-0.22.2/LICENSE.CDDL','LICENSE') {
+            if (!(Test-Path "$bundle/$item")) { throw "Missing $item in ZIP" }
+          }
+          $productVersion = (Get-Item "$bundle/raw_jpg_picker.exe").VersionInfo.ProductVersion
+          if ($productVersion.Split('+')[0] -ne $env:VERSION) { throw "Unexpected product version: $productVersion" }
+          Add-Type -AssemblyName System.Drawing
+          foreach ($format in 'jpg','png') {
+            $out = "$env:RUNNER_TEMP/decoded.$format"
+            & "$bundle/shipian_raw_converter.exe" test/fixtures/rotated.dng $out $format 90
+            if ($LASTEXITCODE) { throw "RAW conversion failed for $format" }
+            $image = [Drawing.Image]::FromFile($out)
+            try {
+              if ($image.Width -ne 192 -or $image.Height -ne 256) { throw "Unexpected image dimensions: $($image.Size)" }
+            } finally { $image.Dispose() }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shipian-${{ needs.prepare.outputs.version }}-Windows
+          path: dist/Shipian-${{ needs.prepare.outputs.version }}-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [prepare, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shipian-${{ needs.prepare.outputs.version }}-*
+          path: dist
+          merge-multiple: true
+      - name: Publish the verified bundles
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          notes=".github/release-notes/$tag.md"
+          (cd dist && sha256sum *.zip > SHA256SUMS.txt)
+          if gh release view "$tag" --json isDraft --jq .isDraft > "$RUNNER_TEMP/is-draft"; then
+            test "$(cat "$RUNNER_TEMP/is-draft")" = true
+            gh release edit "$tag" --target "$GITHUB_SHA" --notes-file "$notes"
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "拾片 $VERSION" --notes-file "$notes"
+          fi
+          gh release upload "$tag" dist/*.zip dist/SHA256SUMS.txt --clobber
+          gh release edit "$tag" --draft=false --latest

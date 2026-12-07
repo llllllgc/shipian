@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -9,6 +10,7 @@ import 'package:raw_jpg_picker/core/models.dart';
 import 'package:raw_jpg_picker/culling_controller.dart';
 import 'package:raw_jpg_picker/ui/culling_home.dart';
 import 'package:raw_jpg_picker/ui/palette.dart';
+import 'package:raw_jpg_picker/ui/photo_stage.dart';
 
 void main() {
   late Directory directory;
@@ -457,7 +459,418 @@ void main() {
     },
   );
 
+  test(
+    'older selection snapshots load with the original paired-photo behavior',
+    () async {
+      final state = await ready();
+      final json = state.toJson()
+        ..remove('rawOnly')
+        ..remove('undoing')
+        ..remove('batchId');
+      final restored = CullingSession.fromJson(json, root);
+      expect(restored.rawOnly, isFalse);
+      expect(restored.undoing, isFalse);
+      await CullingOrganizer().organize(
+        restored,
+        await store(),
+        CancellationToken(),
+      );
+      expect(restored.finished, isTrue);
+    },
+  );
+
+  testWidgets(
+    'organize previews destinations and undo restores files through the home screen',
+    (tester) async {
+      tester.view.physicalSize = const Size(980, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final controller = CullingController();
+      await tester.runAsync(() async {
+        await pair('A', realJpg: true);
+        await controller.openSource(root);
+        controller.decide(PickDecision.keep);
+      });
+      Future<void> click(Finder button, {bool operation = false}) async {
+        // The controller can finish its file operation before its final save
+        // enables the page's buttons again.
+        for (
+          var i = 0;
+          tester.widget<ButtonStyleButton>(button).onPressed == null &&
+              i < 1000;
+          i++
+        ) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+        expect(tester.widget<ButtonStyleButton>(button).onPressed, isNotNull);
+        var started = false, completed = false;
+        void changed() {
+          if (controller.busy) started = true;
+          if (started && !controller.busy) completed = true;
+        }
+
+        if (operation) controller.addListener(changed);
+        try {
+          await tester.runAsync(() => tester.tap(button));
+          for (var i = 0; operation && !completed && i < 1000; i++) {
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 5)),
+            );
+            await tester.pump(const Duration(milliseconds: 10));
+          }
+          if (operation) {
+            expect(completed, isTrue, reason: '整理操作未结束：${controller.error}');
+          }
+        } finally {
+          if (operation) controller.removeListener(changed);
+        }
+        await tester.pumpAndSettle();
+      }
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: Palette.theme,
+          home: CullingHome(controller: controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await click(find.widgetWithText(FilledButton, '整理文件'));
+      expect(find.textContaining('已选 RAW · 1 个文件'), findsOneWidget);
+      expect(find.textContaining('JPG · 1 个文件'), findsOneWidget);
+      expect(
+        find.textContaining('→ ${p.join(pickedRawFolder, 'A.NEF')}'),
+        findsOneWidget,
+      );
+      expect(
+        await tester.runAsync(() => File(p.join(root, 'A.NEF')).exists()),
+        isTrue,
+      );
+      await click(find.widgetWithText(FilledButton, '开始整理'), operation: true);
+      expect(controller.error, isNull);
+      expect(controller.session!.finished, isTrue);
+      await click(find.widgetWithText(TextButton, '撤回本次整理'), operation: true);
+      expect(find.text('将 2 个文件移回以下原位置。'), findsOneWidget);
+      await click(find.widgetWithText(FilledButton, '确认撤回'), operation: true);
+      expect(controller.error, isNull);
+      expect(controller.canDecide, isTrue);
+      expect(
+        await tester.runAsync(() => File(p.join(root, 'A.NEF')).exists()),
+        isTrue,
+      );
+      expect(
+        await tester.runAsync(() => File(p.join(root, 'A.jpg')).exists()),
+        isTrue,
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(controller.prepareToClose);
+      controller.dispose();
+    },
+  );
+
+  test(
+    'RAW-only selection organizes every RAW once and can undo without changing it',
+    () async {
+      await file('A.NEF', 'first RAW');
+      await file('A.ARW', 'another format');
+      await file(p.join('day2', 'A.DNG'), 'nested RAW');
+      final state = await scanCullingFolder(root, CancellationToken());
+      expect(state.rawOnly, isTrue);
+      expect(state.plan.items.length, 3);
+      expect(state.unmatchedRaw, isEmpty);
+      expect(state.missing, 0);
+      expect(state.conflicts, 0);
+      for (var i = 0; i < state.plan.items.length; i++) {
+        state.decisions[state.plan.items[i].jpg.path] = i == 0
+            ? PickDecision.keep
+            : PickDecision.reject;
+      }
+      final original = {
+        for (final raw in state.raws)
+          raw.path: await hashFile(File(raw.path), CancellationToken()),
+      };
+      final value = await store();
+      final organizer = CullingOrganizer();
+      await organizer.organize(state, value, CancellationToken());
+      expect(state.moves.length, 3);
+      expect(await Directory(p.join(root, allJpgFolder)).exists(), isFalse);
+      final reopened = (await value.load())!;
+      expect(reopened.rawOnly, isTrue);
+      await organizer.recover(reopened, value, CancellationToken());
+      await organizer.undo(reopened, value, CancellationToken());
+      expect(reopened.started, isFalse);
+      for (final raw in reopened.raws) {
+        expect(
+          await hashFile(File(raw.path), CancellationToken()),
+          original[raw.path],
+        );
+      }
+    },
+  );
+
+  test(
+    'RAW-only decisions restore on restart and rescan keeps their batch history',
+    () async {
+      await file('A.DNG');
+      final controller = CullingController();
+      await controller.openSource(root);
+      controller.decide(PickDecision.keep);
+      await controller.organize();
+      await controller.revertOrganization();
+      expect(controller.error, isNull);
+      expect(controller.canDecide, isTrue);
+      await controller.rescan();
+      await controller.organize();
+      expect(controller.error, isNull);
+      await controller.prepareToClose();
+      controller.dispose();
+      final reopened = CullingController();
+      addTearDown(reopened.dispose);
+      await reopened.openSource(root);
+      expect(reopened.error, isNull);
+      expect(reopened.session!.rawOnly, isTrue);
+      expect(reopened.session!.count(PickDecision.keep), 1);
+      expect(reopened.canRevert, isTrue);
+      await reopened.prepareToClose();
+    },
+  );
+
+  test(
+    'repeated organize and undo rounds ignore earlier journal records',
+    () async {
+      final state = await ready(),
+          value = await store(),
+          organizer = CullingOrganizer();
+      final before = {
+        for (final move in state.moves)
+          move.source.path: (
+            await hashFile(File(move.source.path), CancellationToken()),
+            (await File(move.source.path).stat()).modified,
+          ),
+      };
+      for (var round = 0; round < 2; round++) {
+        await organizer.organize(state, value, CancellationToken());
+        await organizer.undo(state, value, CancellationToken());
+        expect(state.started, isFalse);
+        expect(state.finished, isFalse);
+        for (final path in before.keys) {
+          expect(
+            await hashFile(File(path), CancellationToken()),
+            before[path]!.$1,
+          );
+          expect((await File(path).stat()).modified, before[path]!.$2);
+        }
+        state.decisions.updateAll(
+          (_, decision) => decision == PickDecision.keep
+              ? PickDecision.reject
+              : PickDecision.keep,
+        );
+      }
+      final restored = (await value.load())!;
+      await organizer.recover(restored, value, CancellationToken());
+      expect(restored.started, isFalse);
+      expect(restored.moved, isEmpty);
+    },
+  );
+
+  test(
+    'undo reports all occupied or modified files before moving any file',
+    () async {
+      final state = await ready(),
+          value = await store(),
+          organizer = CullingOrganizer();
+      await organizer.organize(state, value, CancellationToken());
+      final moves = state.moved.values.toList();
+      await File(moves[0].source.path).writeAsString('new user file');
+      final altered = File(p.join(root, moves[1].destination));
+      await altered.writeAsBytes(List.filled(moves[1].source.size, 120));
+      await altered.setLastModified(
+        DateTime.fromMicrosecondsSinceEpoch(moves[1].source.modifiedMicros),
+      );
+      final issues = await organizer.undoIssues(state, CancellationToken());
+      expect(issues.keys.toSet(), {
+        moves[0].source.relativePath,
+        moves[1].source.relativePath,
+      });
+      await expectLater(
+        organizer.undo(state, value, CancellationToken()),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(await File(moves[0].source.path).readAsString(), 'new user file');
+      for (final move in moves) {
+        expect(await File(p.join(root, move.destination)).exists(), isTrue);
+      }
+    },
+  );
+
+  test(
+    'interrupted undo resumes after reopening and blocks forward sorting',
+    () async {
+      final state = await ready(),
+          value = await store(),
+          organizer = CullingOrganizer();
+      await organizer.organize(state, value, CancellationToken());
+      final token = CancellationToken();
+      await expectLater(
+        organizer.undo(
+          state,
+          value,
+          token,
+          onProgress: (done, _, _) {
+            if (done == 1) token.cancelled = true;
+          },
+        ),
+        throwsA(isA<TaskCancelled>()),
+      );
+      final resumed = (await value.load())!;
+      await organizer.recover(resumed, value, CancellationToken());
+      expect(resumed.undoing, isTrue);
+      expect(resumed.moved.length, 3);
+      await expectLater(
+        organizer.organize(resumed, value, CancellationToken()),
+        throwsFormatException,
+      );
+      await organizer.undo(resumed, value, CancellationToken());
+      expect(resumed.started, isFalse);
+      for (final move in resumed.moves) {
+        expect(await File(move.source.path).exists(), isTrue);
+      }
+    },
+  );
+
+  test(
+    'undo rename before its completion event is recovered from the prepared hash',
+    () async {
+      final state = await ready(),
+          value = await store(),
+          organizer = CullingOrganizer();
+      await organizer.organize(state, value, CancellationToken());
+      final move = state.moved.values.first;
+      await value.append('undoPrepared', move, batchId: state.batchId);
+      commitWithoutReplacing(p.join(root, move.destination), move.source.path);
+      final resumed = (await value.load())!;
+      await organizer.recover(resumed, value, CancellationToken());
+      expect(resumed.undoing, isTrue);
+      expect(resumed.moved.containsKey(move.source.path), isFalse);
+      await organizer.undo(resumed, value, CancellationToken());
+      expect(resumed.started, isFalse);
+    },
+  );
+
+  test(
+    'completed undo recovers when the final state save was interrupted',
+    () async {
+      final state = await ready(),
+          value = await store(),
+          organizer = CullingOrganizer();
+      await organizer.organize(state, value, CancellationToken());
+      for (final move in state.moved.values) {
+        await value.append('undoPrepared', move, batchId: state.batchId);
+        commitWithoutReplacing(
+          p.join(root, move.destination),
+          move.source.path,
+        );
+        await value.append('restored', move, batchId: state.batchId);
+      }
+      final resumed = (await value.load())!;
+      await organizer.recover(resumed, value, CancellationToken());
+      expect(resumed.started, isFalse);
+      expect(resumed.undoing, isFalse);
+      await organizer.organize(resumed, value, CancellationToken());
+      expect(resumed.finished, isTrue);
+    },
+  );
+
+  test(
+    'undo rejects a linked original parent before restoring any photos',
+    () async {
+      if (Platform.isWindows) return;
+      await pair('day1/A');
+      final state = await scanCullingFolder(root, CancellationToken());
+      state.decisions[state.plan.items.single.jpg.path] = PickDecision.keep;
+      final value = await store(), organizer = CullingOrganizer();
+      await organizer.organize(state, value, CancellationToken());
+      await Directory(p.join(root, 'day1')).delete();
+      final outside = await Directory(p.join(root, 'outside')).create();
+      await Link(p.join(root, 'day1')).create(outside.path);
+      final issues = await organizer.undoIssues(state, CancellationToken());
+      expect(issues.length, 2);
+      await expectLater(
+        organizer.undo(state, value, CancellationToken()),
+        throwsA(isA<FileSystemException>()),
+      );
+      expect(await outside.list().isEmpty, isTrue);
+    },
+  );
+
   for (final size in [const Size(980, 760), const Size(1400, 900)]) {
+    testWidgets(
+      'comparison pins the reference, keeps zoom while browsing and exits at $size',
+      (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final controller = CullingController();
+        await tester.runAsync(() async {
+          for (final name in ['A', 'B', 'C']) {
+            await pair(name, realJpg: true);
+          }
+          await controller.openSource(root);
+        });
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: Palette.theme,
+            home: CullingHome(controller: controller),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.runAsync(
+          () => tester.sendKeyEvent(LogicalKeyboardKey.keyC),
+        );
+        await tester.pumpAndSettle();
+        var stage = tester.widget<PhotoStage>(find.byType(PhotoStage));
+        expect(stage.reference!.name, 'A.jpg');
+        expect(stage.entry.name, 'B.jpg');
+        expect(find.byType(InteractiveViewer), findsNWidgets(2));
+        await tester.tap(find.byTooltip('放大'));
+        await tester.pump();
+        final transforms = tester
+            .widgetList<InteractiveViewer>(find.byType(InteractiveViewer))
+            .map((viewer) => viewer.transformationController!)
+            .toList();
+        expect(transforms.first.value.getMaxScaleOnAxis(), closeTo(1.5, .01));
+        await tester.drag(
+          find.byType(InteractiveViewer).last,
+          const Offset(20, 15),
+        );
+        await tester.pumpAndSettle();
+        expect(transforms.first.value, transforms.last.value);
+        await tester.runAsync(
+          () => tester.sendKeyEvent(LogicalKeyboardKey.arrowRight),
+        );
+        await tester.pumpAndSettle();
+        stage = tester.widget<PhotoStage>(find.byType(PhotoStage));
+        expect(stage.reference!.name, 'A.jpg');
+        expect(stage.entry.name, 'C.jpg');
+        expect(transforms.first.value.getMaxScaleOnAxis(), closeTo(1.5, .01));
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<PhotoStage>(find.byType(PhotoStage)).reference,
+          isNull,
+        );
+        expect(find.byType(InteractiveViewer), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        await tester.runAsync(controller.prepareToClose);
+        controller.dispose();
+      },
+    );
     testWidgets(
       'home shows pictures and enables sorting only after all decisions at $size',
       (tester) async {
@@ -480,7 +893,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           tester
-              .widget<FilledButton>(find.widgetWithText(FilledButton, '筛选'))
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
               .onPressed,
           isNull,
         );
@@ -495,7 +908,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           tester
-              .widget<FilledButton>(find.widgetWithText(FilledButton, '筛选'))
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
               .onPressed,
           isNotNull,
         );

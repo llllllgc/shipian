@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'palette.dart';
+import 'photo_inspection.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -432,17 +433,25 @@ class _PhotoViewerState extends State<PhotoViewer> {
                                           ? .01
                                           : 2,
                                     ),
-                                    child: InteractiveViewer(
-                                      transformationController: transform,
-                                      minScale: 1,
-                                      maxScale: 8,
-                                      trackpadScrollCausesScale: true,
-                                      child: PhotoPreview(
-                                        key: ValueKey(
-                                          'main:$generation:${entry.path}',
+                                    child: PhotoInspection(
+                                      key: ValueKey(
+                                        'detail:$generation:${entry.path}',
+                                      ),
+                                      entry: entry,
+                                      service: widget.service,
+                                      transform: transform,
+                                      child: InteractiveViewer(
+                                        transformationController: transform,
+                                        minScale: 1,
+                                        maxScale: 8,
+                                        trackpadScrollCausesScale: true,
+                                        child: PhotoPreview(
+                                          key: ValueKey(
+                                            'main:$generation:${entry.path}',
+                                          ),
+                                          entry: entry,
+                                          service: widget.service,
                                         ),
-                                        entry: entry,
-                                        service: widget.service,
                                       ),
                                     ),
                                   ),
