@@ -25,7 +25,22 @@ void main() {
     );
     root = directory.path;
   });
-  tearDown(() => directory.delete(recursive: true));
+  tearDown(() async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        await directory.delete(recursive: true);
+        return;
+      } on FileSystemException catch (error) {
+        // The Windows image decoder can briefly retain a handle during teardown.
+        if (!Platform.isWindows ||
+            error.osError?.errorCode != 32 ||
+            attempt == 7) {
+          rethrow;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+    }
+  });
   Future<File> file(String relative, [String text = 'photo']) async {
     final result = File(p.join(root, relative));
     await result.parent.create(recursive: true);
@@ -377,7 +392,7 @@ void main() {
         expect(reopened.organizationScope, {jpgPath});
         expect(
           reopened.pathFor(reopened.plan.items.first.jpg),
-          p.join(root, 'JPG/A.jpg'),
+          p.join(root, allJpgFolder, 'A.jpg'),
         );
         expect(reopened.plan.items.last.jpg.path, independent.path);
         expect(reopened.isLocked(reopened.plan.items.last), isFalse);
@@ -616,7 +631,7 @@ void main() {
       await tester.tap(find.widgetWithText(TextButton, '返回'));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('匹配异常'));
+      await tester.runAsync(() => tester.tap(find.text('匹配异常')));
       await tester.pumpAndSettle();
       expect(find.text('有多个 RAW，前往确认'), findsOneWidget);
       await tester.runAsync(
@@ -630,7 +645,10 @@ void main() {
       expect(find.byType(DropdownButton<String>), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
-      await tester.runAsync(controller.prepareToClose);
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+      final closed = await tester.runAsync(controller.prepareToClose);
+      expect(closed, isTrue, reason: controller.error);
       controller.dispose();
     },
   );
