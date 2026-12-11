@@ -4,7 +4,7 @@
 
 拾片仅限个人非商业用途免费使用。处理付费订单或供公司使用须另行取得书面授权。
 
-[下载 macOS 版](https://github.com/llllllgc/shipian/releases/download/v0.7.0/Shipian-0.7.0-macOS.zip) · [下载 Windows x64 版](https://github.com/llllllgc/shipian/releases/download/v0.7.0/Shipian-0.7.0-Windows-x64.zip) · [更新说明](https://github.com/llllllgc/shipian/releases/tag/v0.7.0) · [从源码构建](#开发与打包) · [完整使用许可](LICENSE)
+[下载 macOS 0.7.0](https://github.com/llllllgc/shipian/releases/download/v0.7.0/Shipian-0.7.0-macOS.zip) · [下载 Windows x64 0.6.1](https://github.com/llllllgc/shipian/releases/download/v0.6.1/Shipian-0.6.1-Windows-x64.zip) · [更新说明](https://github.com/llllllgc/shipian/releases/tag/v0.7.0) · [从源码构建](#开发与打包) · [完整使用许可](LICENSE)
 
 ## 首次设置
 
