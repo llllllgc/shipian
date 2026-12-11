@@ -43,15 +43,24 @@ class CullingController extends ChangeNotifier {
     folderAccess: FolderAccess(),
   );
 
-  bool get canDecide => !busy && session != null && !session!.started;
-  bool get canUndo => canDecide && _undo.isNotEmpty;
+  bool get canDecide => current != null && canDecideAt(session!.index);
+  bool canDecideAt(int index) =>
+      !busy &&
+      session != null &&
+      !session!.undoing &&
+      !session!.continuingOrganization &&
+      !session!.isLocked(session!.plan.items[index]);
+  bool get canUndo =>
+      !busy &&
+      session != null &&
+      !session!.undoing &&
+      !session!.continuingOrganization &&
+      _undo.isNotEmpty;
   bool get canSort =>
       !busy &&
       session != null &&
       !session!.undoing &&
-      !session!.finished &&
-      session!.processed == session!.plan.items.length &&
-      session!.conflicts == 0;
+      (session!.continuingOrganization || session!.readyPaths.isNotEmpty);
   bool get canRevert =>
       !busy && session != null && (session!.finished || session!.undoing);
   MatchItem? get current =>
@@ -61,6 +70,8 @@ class CullingController extends ChangeNotifier {
       : [
           for (var i = 0; i < session!.plan.items.length; i++)
             if (filter == '全部' ||
+                (filter == '待整理' &&
+                    !session!.isLocked(session!.plan.items[i])) ||
                 (filter == '未决定' &&
                     session!.decisions[session!.plan.items[i].jpg.path] ==
                         null) ||
@@ -106,6 +117,7 @@ class CullingController extends ChangeNotifier {
         final next =
             await nextStore.load() ?? await scanCullingFolder(root, token);
         await CullingOrganizer().recover(next, nextStore, token);
+        next.includeIndependentRaws();
         await nextStore.save(next);
         await _store?.close();
         _store = nextStore;
@@ -154,13 +166,14 @@ class CullingController extends ChangeNotifier {
     });
   }
 
-  void select(int index) {
+  void select(int index, {bool reveal = false}) {
     if (busy ||
         session == null ||
         index < 0 ||
         index >= session!.plan.items.length) {
       return;
     }
+    if (reveal && !visible.contains(index)) filter = '全部';
     session!.index = index;
     _emit();
     _scheduleSave();
@@ -183,16 +196,23 @@ class CullingController extends ChangeNotifier {
     _emit();
   }
 
-  void decide(PickDecision value) {
+  void decide(PickDecision? value, {bool? advance}) {
     if (!canDecide) return;
     final state = session!, path = current!.jpg.path;
     final previous = state.decisions[path];
+    if (value == null && previous == null) return;
     if (previous != value) _undo.add((path, previous, state.index));
-    state.decisions[path] = value;
+    if (value == null) {
+      state.decisions.remove(path);
+    } else {
+      state.decisions[path] = value;
+    }
     if (filter == '未决定' && state.processed == state.plan.items.length) {
       filter = '全部';
     }
-    if (autoAdvance && (filter == '全部' || filter == '未决定')) {
+    if (value != null &&
+        (advance ?? autoAdvance) &&
+        (filter == '全部' || filter == '未决定' || filter == '待整理')) {
       for (var offset = 1; offset < state.plan.items.length; offset++) {
         final index = (state.index + offset) % state.plan.items.length;
         if (!state.decisions.containsKey(state.plan.items[index].jpg.path)) {
@@ -228,12 +248,13 @@ class CullingController extends ChangeNotifier {
 
   void chooseRaw(String? path) {
     if (!canDecide || current == null) return;
-    if (session!.rawOnly) return;
     final state = session!, item = current!;
+    if (state.isRawEntry(item)) return;
     if (path == null) {
       state.skippedRaw.add(item.jpg.path);
       state.plan = state.plan.choose(state.index, null);
     } else {
+      if (state.lockedRawPaths.contains(path)) return;
       state.skippedRaw.remove(item.jpg.path);
       state.plan = state.plan.choose(state.index, path);
     }
@@ -246,24 +267,39 @@ class CullingController extends ChangeNotifier {
     await _run(true, (token) async {
       await closePreviews?.call();
       await saveNow();
-      await CullingOrganizer().organize(
-        session!,
-        _store!,
-        token,
-        onProgress: (done, count, file) {
-          completed = done;
-          total = count;
-          currentFile = file;
-          _emit();
-        },
-      );
+      final state = session!;
+      try {
+        await CullingOrganizer().organize(
+          state,
+          _store!,
+          token,
+          onProgress: (done, count, file) {
+            completed = done;
+            total = count;
+            currentFile = file;
+            _emit();
+          },
+        );
+      } finally {
+        _undo.removeWhere(
+          (entry) => state.isLocked(state.plan.items[entry.$3]),
+        );
+      }
+      if (state.organizationScope != null &&
+          state.readyPaths.isEmpty &&
+          state.organizedCount < state.plan.items.length) {
+        final remaining = state.plan.items.indexWhere(
+          (item) => !state.isLocked(item),
+        );
+        if (remaining >= 0) {
+          filter = '待整理';
+          state.index = remaining;
+          await saveNow();
+        }
+      } else if (state.waitingCount == 0 && filter == '待整理') {
+        filter = '全部';
+      }
     });
-    try {
-      await saveNow();
-    } catch (exception) {
-      error = _describe(exception);
-      _emit();
-    }
   }
 
   void cancel() {

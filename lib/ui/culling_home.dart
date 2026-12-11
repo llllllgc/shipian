@@ -132,19 +132,42 @@ class _CullingHomeState extends State<CullingHome> {
     setState(() => picking = true);
     try {
       final state = model.session!;
-      final entries = matchedPreviews(state.plan, {
-        for (final file in [
-          ...state.raws,
-          ...state.plan.items.map((i) => i.jpg),
-        ])
-          file.path: state.pathFor(file),
-      });
+      final indices = model.visible;
+      if (indices.isEmpty) return;
+      var lastIndex = indices.indexOf(state.index);
+      if (lastIndex < 0) lastIndex = 0;
+      var lastRawMode = rawView;
+      PreviewEntry entryFor(PhotoFile file) =>
+          PreviewEntry(state.pathFor(file), label: file.relativePath);
       await showPhotoViewer(
         context,
         service: previews,
-        entries: entries,
-        initialIndex: entries.indexWhere((entry) => entry.path == currentPath),
+        entries: [
+          for (final index in indices) entryFor(state.plan.items[index].jpg),
+        ],
+        initialIndex: lastIndex,
+        onSelect: (index) => lastIndex = index,
+        decisionAt: (index) =>
+            state.decisions[state.plan.items[indices[index]].jpg.path],
+        canDecideAt: (index) => model.canDecideAt(indices[index]),
+        onDecide: (index, decision) {
+          model.select(indices[index]);
+          model.decide(decision, advance: false);
+        },
+        rawAt: (index) {
+          final item = state.plan.items[indices[index]];
+          final raw = state.rawFor(item);
+          return raw == null || state.isRawEntry(item) ? null : entryFor(raw);
+        },
+        preferRaw: lastRawMode,
+        onRawModeChanged: (value) => lastRawMode = value,
       );
+      if (mounted && model.session == state) {
+        setState(() {
+          rawView = lastRawMode;
+        });
+        model.select(indices[lastIndex], reveal: true);
+      }
     } finally {
       if (mounted) setState(() => picking = false);
     }
@@ -243,42 +266,48 @@ class _CullingHomeState extends State<CullingHome> {
 
   Future<void> issues() async {
     final state = model.session;
-    if (state == null) return;
-    await showDialog<void>(
+    if (state == null || model.busy || picking) return;
+    final items = state.plan.items;
+    final rows = [
+      for (var i = 0; i < items.length; i++)
+        if (state.rawFor(items[i]) == null) i,
+    ];
+    final raws = state.unmatchedRaw;
+    final result = await showDialog<(int?, PreviewEntry?)>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('匹配异常'),
         content: SizedBox(
           width: 520,
           height: 300,
-          child: ListView(
-            children: [
-              for (final item in state.plan.items)
-                if (state.rawFor(item) == null)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 12),
-                    child: Text(
-                      '${item.jpg.relativePath}\n${item.status.name == 'conflict' && !state.skippedRaw.contains(item.jpg.path) ? '请在右栏选择 RAW，或选择仅整理 JPG' : '仅整理 JPG'}',
-                      style: const TextStyle(fontSize: 12),
-                    ),
+          child: ListView.builder(
+            itemCount: rows.length + raws.length,
+            itemBuilder: (context, index) {
+              if (index < rows.length) {
+                final target = rows[index];
+                final item = items[target];
+                return ListTile(
+                  title: Text(item.jpg.relativePath),
+                  subtitle: Text(
+                    state.hasConflict(item)
+                        ? '有多个 RAW，前往确认'
+                        : '无已确认的 RAW，仅整理 JPG',
                   ),
-              if (state.unmatchedRaw.isNotEmpty)
-                const Padding(
-                  padding: EdgeInsets.only(bottom: 10),
-                  child: Text(
-                    '以下 RAW 无对应 JPG，留在原处',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                  ),
-                ),
-              for (final raw in state.unmatchedRaw)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: Text(
-                    raw.relativePath,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                ),
-            ],
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.pop(context, (target, null)),
+                );
+              }
+              final raw = raws[index - rows.length];
+              return ListTile(
+                title: Text(raw.relativePath),
+                subtitle: const Text('当前未配对，点击预览 RAW'),
+                trailing: const Icon(Icons.visibility_outlined),
+                onTap: () => Navigator.pop(context, (
+                  null,
+                  PreviewEntry(state.pathFor(raw), label: raw.relativePath),
+                )),
+              );
+            },
           ),
         ),
         actions: [
@@ -289,6 +318,17 @@ class _CullingHomeState extends State<CullingHome> {
         ],
       ),
     );
+    if (!mounted || model.session != state || result == null) return;
+    final (index, preview) = result;
+    if (index != null) {
+      setState(() {
+        referenceSource = null;
+        rawView = false;
+      });
+      model.select(index, reveal: true);
+    } else if (preview != null) {
+      await showPhotoViewer(context, service: previews, entries: [preview]);
+    }
   }
 
   Future<void> sort() async {
@@ -415,6 +455,10 @@ class _CullingHomeState extends State<CullingHome> {
     final keep = state?.count(PickDecision.keep) ?? 0;
     final reject = state?.count(PickDecision.reject) ?? 0;
     final total = state?.plan.items.length ?? 0;
+    final organized = state?.organizedCount ?? 0;
+    final issueCount = state == null
+        ? 0
+        : state.conflicts + state.missing + state.unmatchedRaw.length;
     final raw = item == null ? null : state!.rawFor(item);
     final referenceEntry = reference;
     return WorkspaceFrame(
@@ -436,7 +480,7 @@ class _CullingHomeState extends State<CullingHome> {
         ],
         if (state != null)
           Text(
-            '已处理 ${state.processed} / $total',
+            '已标记 ${state.processed} / $total${organized > 0 ? ' · 已整理 $organized' : ''}',
             style: const TextStyle(fontSize: 12, color: Palette.muted),
           ),
       ],
@@ -459,6 +503,8 @@ class _CullingHomeState extends State<CullingHome> {
               ('未决定', Icons.radio_button_unchecked, total - keep - reject),
               ('保留', Icons.check, keep),
               ('不要', Icons.close, reject),
+              if (state.organizationScope != null)
+                ('待整理', Icons.pending_actions, state.waitingCount),
             ])
               SidebarRow(
                 label: label,
@@ -466,6 +512,13 @@ class _CullingHomeState extends State<CullingHome> {
                 count: count,
                 selected: model.filter == label,
                 onTap: enabled ? () => model.setFilter(label) : null,
+              ),
+            if (issueCount > 0)
+              SidebarRow(
+                label: '匹配异常',
+                icon: Icons.rule_outlined,
+                count: issueCount,
+                onTap: enabled ? issues : null,
               ),
           ],
         ],
@@ -537,8 +590,9 @@ class _CullingHomeState extends State<CullingHome> {
                                     ? compare
                                     : null,
                                 showingRaw:
-                                    state.rawOnly || (rawView && raw != null),
-                                onFormat: raw == null || state.rawOnly
+                                    state.isRawEntry(item!) ||
+                                    (rawView && raw != null),
+                                onFormat: raw == null || state.isRawEntry(item)
                                     ? null
                                     : (value) =>
                                           setState(() => rawView = value),
@@ -572,11 +626,11 @@ class _CullingHomeState extends State<CullingHome> {
                           ],
                         ),
                 ),
-                if (position >= 0 && referenceEntry == null) ...[
+                if (referenceEntry == null) ...[
                   const VerticalDivider(width: 1),
                   SizedBox(
                     width: MediaQuery.sizeOf(context).width < 1150 ? 204 : 244,
-                    child: _decisions(),
+                    child: _decisions(showPhoto: position >= 0),
                   ),
                 ],
               ],
@@ -584,10 +638,12 @@ class _CullingHomeState extends State<CullingHome> {
     );
   }
 
-  Widget _decisions() {
+  Widget _decisions({required bool showPhoto}) {
     final state = model.session!,
         item = model.current!,
         decision = state.decisions[item.jpg.path];
+    final locked = state.isLocked(item);
+    final lockedRaws = locked ? const <String>{} : state.lockedRawPaths;
     return ColoredBox(
       color: Colors.white,
       child: Padding(
@@ -595,117 +651,111 @@ class _CullingHomeState extends State<CullingHome> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Text(
-              '照片信息',
-              style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-            ),
-            const SizedBox(height: 20),
-            Text(
-              item.jpg.name,
-              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              formatBytes(item.jpg.size),
-              style: const TextStyle(fontSize: 12, color: Palette.muted),
-            ),
-            const SizedBox(height: 16),
-            const Divider(),
-            const SizedBox(height: 16),
-            Text(
-              state.finished
-                  ? '已整理'
-                  : decision == null
-                  ? '未决定'
-                  : decision == PickDecision.keep
-                  ? '已标记保留'
-                  : '已标记不要',
-              style: const TextStyle(fontSize: 12, color: Palette.muted),
-            ),
-            const SizedBox(height: 10),
-            if (!state.started) ...[
-              Tooltip(
-                message: '保留（1 / P）',
-                child: FilledButton.icon(
-                  onPressed: model.canDecide && !picking
-                      ? () => decide(PickDecision.keep)
-                      : null,
-                  icon: const Icon(Icons.check, size: 20),
-                  label: const Text('保留'),
-                ),
+            if (showPhoto) ...[
+              const Text(
+                '照片信息',
+                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
               ),
-              const SizedBox(height: 10),
-              Tooltip(
-                message: '不要（2 / X）',
-                child: OutlinedButton.icon(
-                  onPressed: model.canDecide && !picking
-                      ? () => decide(PickDecision.reject)
-                      : null,
-                  icon: const Icon(Icons.close, size: 20),
-                  label: const Text('不要'),
-                ),
-              ),
-              TextButton.icon(
-                onPressed: model.canUndo && !picking ? model.undo : null,
-                icon: const Icon(Icons.undo, size: 17),
-                label: const Text('撤销'),
-              ),
-            ],
-            if (!state.rawOnly) ...[
-              const SizedBox(height: 18),
+              const SizedBox(height: 20),
               Text(
-                '对应 RAW',
+                item.jpg.name,
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                formatBytes(item.jpg.size),
                 style: const TextStyle(fontSize: 12, color: Palette.muted),
               ),
-              const SizedBox(height: 8),
-              if (item.candidates.length > 1)
-                DropdownButton<String>(
-                  isExpanded: true,
-                  value: state.skippedRaw.contains(item.jpg.path)
-                      ? ''
-                      : item.raw?.path,
-                  hint: const Text('选择 RAW', style: TextStyle(fontSize: 12)),
-                  items: [
-                    for (final raw in item.candidates)
-                      DropdownMenuItem(
-                        value: raw.path,
-                        child: Text(
-                          raw.relativePath,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                    const DropdownMenuItem(
-                      value: '',
-                      child: Text('仅整理 JPG', style: TextStyle(fontSize: 12)),
-                    ),
-                  ],
-                  onChanged: model.canDecide
-                      ? (value) => model.chooseRaw(value == '' ? null : value)
-                      : null,
-                )
-              else
+              const SizedBox(height: 16),
+              const Divider(),
+              const SizedBox(height: 16),
+              Text(
+                locked
+                    ? (state.finished ? '已整理' : '整理已锁定')
+                    : decision == null
+                    ? '未决定'
+                    : decision == PickDecision.keep
+                    ? '已标记保留'
+                    : '已标记不要',
+                style: const TextStyle(fontSize: 12, color: Palette.muted),
+              ),
+              const SizedBox(height: 10),
+              if (!locked && !state.undoing) ...[
+                Tooltip(
+                  message: '保留（1 / P）',
+                  child: FilledButton.icon(
+                    onPressed: model.canDecide && !picking
+                        ? () => decide(PickDecision.keep)
+                        : null,
+                    icon: const Icon(Icons.check, size: 20),
+                    label: const Text('保留'),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Tooltip(
+                  message: '不要（2 / X）',
+                  child: OutlinedButton.icon(
+                    onPressed: model.canDecide && !picking
+                        ? () => decide(PickDecision.reject)
+                        : null,
+                    icon: const Icon(Icons.close, size: 20),
+                    label: const Text('不要'),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: model.canUndo && !picking ? model.undo : null,
+                  icon: const Icon(Icons.undo, size: 17),
+                  label: const Text('撤销'),
+                ),
+              ],
+              if (!state.isRawEntry(item)) ...[
+                const SizedBox(height: 18),
                 Text(
-                  item.raw?.relativePath ?? '未找到',
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: item.raw == null ? Palette.amber : Palette.ink,
-                  ),
+                  '对应 RAW',
+                  style: const TextStyle(fontSize: 12, color: Palette.muted),
                 ),
-              if (state.conflicts + state.missing + state.unmatchedRaw.length >
-                  0)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton(
-                    onPressed: issues,
-                    child: Text(
-                      '匹配异常 ${state.conflicts + state.missing + state.unmatchedRaw.length}',
-                      style: const TextStyle(fontSize: 12),
+                const SizedBox(height: 8),
+                if (item.candidates.length > 1)
+                  DropdownButton<String>(
+                    isExpanded: true,
+                    value: state.skippedRaw.contains(item.jpg.path)
+                        ? ''
+                        : item.raw?.path,
+                    hint: const Text('选择 RAW', style: TextStyle(fontSize: 12)),
+                    items: [
+                      for (final raw in item.candidates)
+                        DropdownMenuItem(
+                          value: raw.path,
+                          enabled: !lockedRaws.contains(raw.path),
+                          child: Text(
+                            '${raw.relativePath}${lockedRaws.contains(raw.path) ? '（已整理）' : ''}',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      const DropdownMenuItem(
+                        value: '',
+                        child: Text('仅整理 JPG', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                    onChanged: model.canDecide
+                        ? (value) => model.chooseRaw(value == '' ? null : value)
+                        : null,
+                  )
+                else
+                  Text(
+                    item.raw?.relativePath ?? '未找到',
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: item.raw == null ? Palette.amber : Palette.ink,
                     ),
                   ),
-                ),
+              ],
             ],
             const Spacer(),
             if (model.busy) ...[
@@ -727,24 +777,48 @@ class _CullingHomeState extends State<CullingHome> {
                 onPressed: model.canRevert && !picking ? revert : null,
                 child: const Text('继续撤回'),
               )
-            else if (state.finished) ...[
-              for (final folder in state.folders)
-                TextButton.icon(
-                  onPressed: () => openFolder(folder),
-                  icon: const Icon(Icons.folder_open_outlined, size: 17),
-                  label: Text(folder),
+            else ...[
+              if (state.finished &&
+                  state.organizedCount < state.plan.items.length)
+                PopupMenuButton<String>(
+                  tooltip: '打开整理目录',
+                  onSelected: openFolder,
+                  itemBuilder: (_) => [
+                    for (final folder in state.folders)
+                      PopupMenuItem(value: folder, child: Text(folder)),
+                  ],
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 8),
+                    child: Text('打开整理目录', textAlign: TextAlign.center),
+                  ),
                 ),
-              TextButton.icon(
-                onPressed: model.canRevert && !picking ? revert : null,
-                icon: const Icon(Icons.undo, size: 17),
-                label: const Text('撤回本次整理'),
-              ),
-            ] else
-              FilledButton.icon(
-                onPressed: model.canSort && !picking ? sort : null,
-                icon: const Icon(Icons.folder_copy_outlined, size: 18),
-                label: Text(state.started ? '继续整理' : '整理文件'),
-              ),
+              if (state.finished &&
+                  state.organizedCount == state.plan.items.length)
+                for (final folder in state.folders)
+                  TextButton.icon(
+                    onPressed: () => openFolder(folder),
+                    icon: const Icon(Icons.folder_open_outlined, size: 17),
+                    label: Text(folder),
+                  ),
+              if (state.finished)
+                TextButton.icon(
+                  onPressed: model.canRevert && !picking ? revert : null,
+                  icon: const Icon(Icons.undo, size: 17),
+                  label: Text(state.undoLabel),
+                ),
+              if (state.organizedCount < state.plan.items.length) ...[
+                if (!model.canSort && !picking)
+                  const Text(
+                    '标记照片并确认 RAW 后即可整理。',
+                    style: TextStyle(fontSize: 12, color: Palette.muted),
+                  ),
+                FilledButton.icon(
+                  onPressed: model.canSort && !picking ? sort : null,
+                  icon: const Icon(Icons.folder_copy_outlined, size: 18),
+                  label: Text(state.continuingOrganization ? '继续整理' : '整理文件'),
+                ),
+              ],
+            ],
           ],
         ),
       ),

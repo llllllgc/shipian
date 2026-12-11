@@ -1,10 +1,51 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <shlguid.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <string>
+#include <wrl/client.h>
 #include <flutter/standard_method_codec.h>
 #include <flutter/method_result_functions.h>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+HRESULT RecycleFile(const std::string& path) {
+  const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                        path.c_str(), -1, nullptr, 0);
+  if (length <= 1 || path.find('\0') != std::string::npos) return E_INVALIDARG;
+  std::wstring wide(length, L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1,
+                          wide.data(), length) != length) return E_INVALIDARG;
+  const DWORD attributes = GetFileAttributesW(wide.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES) {
+    return HRESULT_FROM_WIN32(GetLastError());
+  }
+  if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+    return E_INVALIDARG;
+  }
+
+  Microsoft::WRL::ComPtr<IShellItem> source, parent, bin, recycled;
+  Microsoft::WRL::ComPtr<ITransferSource> transfer;
+  HRESULT hr = SHCreateItemFromParsingName(wide.c_str(), nullptr,
+                                           IID_PPV_ARGS(source.GetAddressOf()));
+  if (FAILED(hr)) return hr;
+  hr = source->GetParent(parent.GetAddressOf());
+  if (FAILED(hr)) return hr;
+  hr = parent->BindToHandler(nullptr, BHID_Transfer,
+                             IID_PPV_ARGS(transfer.GetAddressOf()));
+  if (FAILED(hr)) return hr;
+  hr = SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT,
+                            nullptr, IID_PPV_ARGS(bin.GetAddressOf()));
+  if (FAILED(hr)) return hr;
+  hr = transfer->RecycleItem(source.Get(), bin.Get(), TSF_NORMAL,
+                             recycled.GetAddressOf());
+  if (FAILED(hr)) return hr;
+  return recycled.Get() != nullptr ? S_OK : E_FAIL;
+}
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -30,6 +71,22 @@ bool FlutterWindow::OnCreate() {
   lifecycle_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       flutter_controller_->engine()->messenger(), "shipian/lifecycle",
       &flutter::StandardMethodCodec::GetInstance());
+  recycle_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "shipian/recycle",
+      &flutter::StandardMethodCodec::GetInstance());
+  recycle_channel_->SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() != "recycleFile") {
+      result->NotImplemented();
+      return;
+    }
+    const auto* path = call.arguments() ? std::get_if<std::string>(call.arguments()) : nullptr;
+    const HRESULT hr = path ? RecycleFile(*path) : E_INVALIDARG;
+    if (SUCCEEDED(hr)) {
+      result->Success();
+    } else {
+      result->Error("recycle", "HRESULT " + std::to_string(hr));
+    }
+  });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -46,6 +103,7 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
+    recycle_channel_.reset();
     lifecycle_channel_.reset();
     flutter_controller_ = nullptr;
   }

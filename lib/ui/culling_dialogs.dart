@@ -10,7 +10,15 @@ Future<bool?> showCullingPreview(
   bool undo = false,
   Map<String, String> issues = const {},
 }) {
-  final moves = undo ? session.moved.values.toList() : session.moves;
+  final resuming = session.continuingOrganization;
+  final ready = undo || resuming ? const <String>{} : session.readyPaths;
+  final moves = undo
+      ? session.moved.values.toList()
+      : resuming
+      ? session.pendingMoves
+      : session.movesFor(ready);
+  final deferred =
+      session.plan.items.length - session.organizedCount - ready.length;
   final groups = {
     for (final folder in session.folders)
       folder: moves
@@ -20,7 +28,7 @@ Future<bool?> showCullingPreview(
   return showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
-      title: Text(undo ? '撤回本次整理' : '整理文件'),
+      title: Text(undo ? session.undoLabel : '整理文件'),
       content: SizedBox(
         width: 560,
         height: 400,
@@ -40,9 +48,14 @@ Future<bool?> showCullingPreview(
                     '${group.key} · ${group.value.length} 个文件 · ${formatBytes(group.value.fold<int>(0, (sum, move) => sum + move.source.size))}',
                   ),
                 ),
-              if (session.missing > 0 || session.unmatchedRaw.isNotEmpty)
+              if (!resuming && deferred > 0)
                 Text(
-                  '${session.missing} 张 JPG 无对应 RAW，${session.unmatchedRaw.length} 个未配对 RAW 留在原处。',
+                  '本次整理 ${ready.length} 张，另有 $deferred 张留待处理。',
+                  style: const TextStyle(fontSize: 12, color: Palette.muted),
+                ),
+              if (session.unmatchedRaw.isNotEmpty)
+                Text(
+                  '${session.unmatchedRaw.length} 个未配对 RAW 留在原处。',
                   style: const TextStyle(fontSize: 12, color: Palette.muted),
                 ),
             ] else

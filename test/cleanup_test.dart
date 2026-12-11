@@ -5,6 +5,8 @@ import 'package:raw_jpg_picker/core/cleanup.dart';
 import 'package:raw_jpg_picker/core/exporter.dart';
 import 'package:raw_jpg_picker/core/matcher.dart';
 import 'package:raw_jpg_picker/core/models.dart';
+import 'package:raw_jpg_picker/core/task_recovery.dart';
+import 'package:raw_jpg_picker/core/task_snapshot.dart';
 
 void main() {
   late Directory fixture;
@@ -96,6 +98,57 @@ void main() {
             .preview(plan, result, alreadyDeleted: clean.deleted.toSet())
             .targets,
         isEmpty,
+      );
+    },
+  );
+  test(
+    'recycle mode preserves a file when the system rejects recycling',
+    () async {
+      final plan = await scan(), result = await archive(plan);
+      final bin = await Directory(p.join(fixture.path, 'test-bin')).create();
+      final originalJpg = plan.items.single.jpg.path;
+      final originalRaw = plan.items.single.raw!.path;
+      final clean = await SourceCleanup().clean(
+        plan: plan,
+        archive: result,
+        token: CancellationToken(),
+        mode: CleanupMode.trash,
+        moveToTrash: (path) async {
+          if (path == originalRaw) {
+            throw FileSystemException(
+              'Volume does not support recycling',
+              path,
+            );
+          }
+          await File(path).rename(p.join(bin.path, p.basename(path)));
+        },
+      );
+      expect(clean.deleted, [originalJpg]);
+      expect(clean.trashed, [originalJpg]);
+      expect(clean.reclaimedBytes, 0);
+      expect(clean.failures.keys, [originalRaw]);
+      final reopened = await TaskRecovery().recover(
+        TaskSnapshot(
+          id: 'recycled-pair',
+          updatedAt: DateTime.now(),
+          jpgRoot: plan.jpgRoot,
+          rawRoot: plan.rawRoot,
+          outputRoot: p.dirname(result.directory),
+          plan: plan,
+          archive: result,
+        ),
+      );
+      expect(reopened.cleanup!.deleted, [originalJpg]);
+      expect(reopened.cleanup!.trashed, [originalJpg]);
+      expect(reopened.cleanup!.reclaimedBytes, 0);
+      expect(await File(originalRaw).readAsString(), 'RAW content');
+      expect(
+        await File(p.join(bin.path, 'DSC_1.jpg')).readAsString(),
+        'JPG content',
+      );
+      expect(
+        await File(p.join(result.directory, 'JPG/DSC_1.jpg')).readAsString(),
+        'JPG content',
       );
     },
   );

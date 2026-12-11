@@ -68,9 +68,14 @@ class SourceCleanup {
     required MatchPlan plan,
     required ExportResult archive,
     required CancellationToken token,
+    CleanupMode mode = CleanupMode.permanent,
+    Future<void> Function(String)? moveToTrash,
     Set<String> alreadyDeleted = const {},
     void Function(CopyProgress)? onProgress,
   }) async {
+    if (mode == CleanupMode.trash && moveToTrash == null) {
+      throw const FormatException('当前系统无法将文件移到回收站。');
+    }
     final preparation = preview(plan, archive, alreadyDeleted: alreadyDeleted);
     if (preparation.targets.isEmpty) {
       return const CleanupResult(
@@ -87,6 +92,7 @@ class SourceCleanup {
       throw const FormatException('归档目录位置已变化，本次不会清理源文件。');
     }
     final deleted = <String>[];
+    final toTrash = mode == CleanupMode.trash;
     final failures = <String, String>{};
     final destinationSnapshots = <String, PhotoFile>{};
     var bytes = 0, cancelled = false;
@@ -118,6 +124,7 @@ class SourceCleanup {
       token.check();
       await log({
         'status': 'confirmationAccepted',
+        'mode': mode.name,
         'targets': preparation.targets.map((r) => r.toJson()).toList(),
       });
       // Preflight every pair before removing anything. A changed or missing JPG
@@ -176,15 +183,28 @@ class SourceCleanup {
               'status': 'deleting',
               'source': receipt.source.path,
               'destination': receipt.destinationRelativePath,
+              'mode': mode.name,
             });
             token.check();
-            await File(receipt.source.path).delete();
+            if (toTrash) {
+              await moveToTrash!(receipt.source.path);
+              if (await FileSystemEntity.type(
+                    receipt.source.path,
+                    followLinks: false,
+                  ) !=
+                  FileSystemEntityType.notFound) {
+                throw FileSystemException('文件仍在原位置，未完成回收', receipt.source.path);
+              }
+            } else {
+              await File(receipt.source.path).delete();
+            }
             deleted.add(receipt.source.path);
             bytes += receipt.source.size;
             await log({
               'status': 'deleted',
               'source': receipt.source.path,
               'bytes': receipt.source.size,
+              'mode': mode.name,
             });
           } on FileSystemException catch (exception) {
             failures[receipt.source.path] = exception.toString();
@@ -214,9 +234,12 @@ class SourceCleanup {
     cancelled = cancelled || token.cancelled;
     final summary = {
       'deleted': deleted,
+      'mode': mode.name,
+      'trashed': toTrash ? deleted : const [],
       'failures': failures,
       'cancelled': cancelled,
-      'reclaimedLogicalBytes': bytes,
+      'processedLogicalBytes': bytes,
+      'reclaimedLogicalBytes': toTrash ? 0 : bytes,
       'error': error,
       'previouslyDeleted': alreadyDeleted.toList(),
     };
@@ -230,9 +253,10 @@ class SourceCleanup {
     }
     return CleanupResult(
       deleted: List.unmodifiable(deleted),
+      trashed: toTrash ? List.unmodifiable(deleted) : const [],
       failures: Map.unmodifiable(failures),
       cancelled: cancelled,
-      reclaimedBytes: bytes,
+      reclaimedBytes: toTrash ? 0 : bytes,
       error: error,
     );
   }

@@ -63,6 +63,7 @@ class TaskSnapshot {
         ? null
         : {
             'deleted': cleanup!.deleted,
+            'trashed': cleanup!.trashed,
             'failures': cleanup!.failures,
             'cancelled': cleanup!.cancelled,
             'reclaimedBytes': cleanup!.reclaimedBytes,
@@ -96,6 +97,7 @@ class TaskSnapshot {
           ? null
           : CleanupResult(
               deleted: List<String>.from(c['deleted']),
+              trashed: List<String>.from(c['trashed'] ?? const []),
               failures: Map<String, String>.from(c['failures']),
               cancelled: c['cancelled'] as bool,
               reclaimedBytes: c['reclaimedBytes'] as int,
@@ -292,7 +294,8 @@ void validateSnapshot(TaskSnapshot task) {
     }
   }
   if (task.cleanup != null &&
-      !task.cleanup!.deleted.every(receiptPaths.contains)) {
+      (!task.cleanup!.deleted.every(receiptPaths.contains) ||
+          !task.cleanup!.deleted.toSet().containsAll(task.cleanup!.trashed))) {
     throw const FormatException('清理记录超出归档范围');
   }
   for (final entry

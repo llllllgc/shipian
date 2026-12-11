@@ -265,8 +265,10 @@ class _WorkbenchState extends State<Workbench> {
 
   Future<void> _confirmCleanup() async {
     final preview = model.cleanupPreview;
+    final trashName = Platform.isMacOS ? '废纸篓' : '回收站';
+    var mode = CleanupMode.trash;
     var acknowledged = false;
-    final yes = await showDialog<bool>(
+    final confirmed = await showDialog<CleanupMode>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, update) => AlertDialog(
@@ -283,7 +285,7 @@ class _WorkbenchState extends State<Workbench> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '预计减少 ${formatBytes(preview.totalBytes)}',
+                  '源文件共 ${formatBytes(preview.totalBytes)}',
                   style: const TextStyle(fontSize: 13, color: Palette.muted),
                 ),
                 const SizedBox(height: 12),
@@ -325,17 +327,38 @@ class _WorkbenchState extends State<Workbench> {
                     style: const TextStyle(color: Palette.amber, fontSize: 12),
                   ),
                 const SizedBox(height: 12),
+                SegmentedButton<CleanupMode>(
+                  segments: [
+                    ButtonSegment(
+                      value: CleanupMode.trash,
+                      label: Text('移到$trashName'),
+                    ),
+                    const ButtonSegment(
+                      value: CleanupMode.permanent,
+                      label: Text('永久删除'),
+                    ),
+                  ],
+                  selected: {mode},
+                  onSelectionChanged: (values) => update(() {
+                    mode = values.single;
+                    acknowledged = false;
+                  }),
+                ),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
                   controlAffinity: ListTileControlAffinity.leading,
                   value: acknowledged,
                   onChanged: (value) => update(() => acknowledged = value!),
-                  title: const Text(
-                    '已核对归档。永久删除上述源文件，不进入回收站。',
+                  title: Text(
+                    mode == CleanupMode.trash
+                        ? '已核对归档，确认将上述源文件移到$trashName。清空$trashName后才会释放空间。'
+                        : '已核对归档，确认永久删除上述源文件。',
                     style: TextStyle(
                       fontSize: 12,
                       height: 1.7,
-                      color: Palette.red,
+                      color: mode == CleanupMode.permanent
+                          ? Palette.red
+                          : Palette.ink,
                     ),
                   ),
                 ),
@@ -344,21 +367,27 @@ class _WorkbenchState extends State<Workbench> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(context, false),
+              onPressed: () => Navigator.pop(context),
               child: const Text('保留源文件'),
             ),
             FilledButton(
-              style: FilledButton.styleFrom(backgroundColor: Palette.red),
-              onPressed: acknowledged
-                  ? () => Navigator.pop(context, true)
+              style: mode == CleanupMode.permanent
+                  ? FilledButton.styleFrom(backgroundColor: Palette.red)
                   : null,
-              child: Text('删除 ${preview.targets.length} 个源文件'),
+              onPressed: acknowledged
+                  ? () => Navigator.pop(context, mode)
+                  : null,
+              child: Text(
+                mode == CleanupMode.trash
+                    ? '移到$trashName'
+                    : '删除 ${preview.targets.length} 个源文件',
+              ),
             ),
           ],
         ),
       ),
     );
-    if (yes == true && mounted) await model.cleanSources();
+    if (confirmed != null && mounted) await model.cleanSources(mode: confirmed);
   }
 
   Future<void> _openResult() async {
@@ -696,11 +725,18 @@ class _WorkbenchState extends State<Workbench> {
         : cleanup.failures.isEmpty &&
               cleanup.error == null &&
               !cleanup.cancelled;
+    final trash = Platform.isMacOS ? '废纸篓' : '回收站';
     final title = model.restoration != null
         ? '已恢复 ${model.restoration!.restored.length} 个文件'
         : cleanup == null
         ? '${result.cancelled ? '已取消' : '已归档'} · ${result.copied.length} RAW / ${result.copiedJpg.length} JPG'
-        : '已清理 ${cleanup.deleted.length} 个源文件 · ${formatBytes(cleanup.reclaimedBytes)}';
+        : [
+            '已清理 ${cleanup.deleted.length} 个源文件',
+            if (cleanup.trashed.isNotEmpty)
+              '${cleanup.trashed.length} 个已移到$trash',
+            if (cleanup.reclaimedBytes > 0)
+              '永久删除 ${formatBytes(cleanup.reclaimedBytes)}',
+          ].join(' · ');
     return Container(
       width: double.infinity,
       color: Palette.background,
@@ -750,9 +786,12 @@ class _WorkbenchState extends State<Workbench> {
                     style: const TextStyle(fontSize: 12, color: Palette.amber),
                   ),
                 if (cleanup != null && cleanup.failures.isNotEmpty)
-                  Text(
-                    '清理失败 ${cleanup.failures.length} 项',
-                    style: const TextStyle(fontSize: 12, color: Palette.red),
+                  Tooltip(
+                    message: cleanup.failures.values.join('\n'),
+                    child: Text(
+                      '清理失败 ${cleanup.failures.length} 项',
+                      style: const TextStyle(fontSize: 12, color: Palette.red),
+                    ),
                   ),
                 if (cleanup?.cancelled == true)
                   const Text(

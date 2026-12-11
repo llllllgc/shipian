@@ -141,40 +141,44 @@ void main() {
     },
   );
 
-  test('foreground preview is processed before waiting thumbnails', () async {
-    final started = Completer<void>(), release = Completer<void>();
-    final a = await raw.copy(p.join(root.path, 'a.nef'));
-    final b = await raw.copy(p.join(root.path, 'b.nef'));
-    final c = await raw.copy(p.join(root.path, 'c.nef'));
-    final decoder = PreviewDecoder(
-      before: (input, _) async {
-        if (p.basename(input) == 'a.nef') {
-          started.complete();
-          await release.future;
-        }
-      },
-    );
-    final service = PhotoPreviewService(
-      cacheDirectory: cache,
-      decoder: decoder,
-    );
-    addTearDown(service.close);
-    final first = service.load(
-      PreviewEntry(a.path),
-      CancellationToken(),
-      thumbnail: true,
-    );
-    await started.future;
-    final second = service.load(
-      PreviewEntry(b.path),
-      CancellationToken(),
-      thumbnail: true,
-    );
-    final third = service.load(PreviewEntry(c.path), CancellationToken());
-    release.complete();
-    await Future.wait([first, second, third]);
-    expect(decoder.calls, ['a.nef', 'c.nef', 'b.nef']);
-  });
+  test(
+    'foreground interrupts a running thumbnail, which then resumes',
+    () async {
+      final started = Completer<void>();
+      final a = await raw.copy(p.join(root.path, 'a.nef'));
+      final b = await raw.copy(p.join(root.path, 'b.nef'));
+      final c = await raw.copy(p.join(root.path, 'c.nef'));
+      final decoder = PreviewDecoder(
+        before: (input, token) async {
+          if (p.basename(input) == 'a.nef' && !started.isCompleted) {
+            started.complete();
+            while (!token.cancelled) {
+              await Future<void>.delayed(const Duration(milliseconds: 1));
+            }
+          }
+        },
+      );
+      final service = PhotoPreviewService(
+        cacheDirectory: cache,
+        decoder: decoder,
+      );
+      addTearDown(service.close);
+      final first = service.load(
+        PreviewEntry(a.path),
+        CancellationToken(),
+        thumbnail: true,
+      );
+      await started.future;
+      final second = service.load(
+        PreviewEntry(b.path),
+        CancellationToken(),
+        thumbnail: true,
+      );
+      final third = service.load(PreviewEntry(c.path), CancellationToken());
+      await Future.wait([first, second, third]);
+      expect(decoder.calls, ['a.nef', 'c.nef', 'a.nef', 'b.nef']);
+    },
+  );
 
   test(
     'closing cancels active and queued work and removes partial previews',

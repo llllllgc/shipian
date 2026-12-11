@@ -90,7 +90,11 @@ class TaskCancelled implements Exception {
 }
 
 class CancellationToken {
-  bool cancelled = false;
+  CancellationToken({this.parent});
+  final CancellationToken? parent;
+  bool _cancelled = false;
+  bool get cancelled => _cancelled || (parent?.cancelled ?? false);
+  set cancelled(bool value) => _cancelled = value;
   void check() {
     if (cancelled) throw TaskCancelled();
   }
@@ -174,15 +178,19 @@ class CleanupPreview {
   int get totalBytes => targets.fold(0, (sum, t) => sum + t.source.size);
 }
 
+enum CleanupMode { trash, permanent }
+
 class CleanupResult {
   const CleanupResult({
     required this.deleted,
     required this.failures,
     required this.cancelled,
     required this.reclaimedBytes,
+    this.trashed = const [],
     this.error,
   });
   final List<String> deleted;
+  final List<String> trashed;
   final Map<String, String> failures;
   final bool cancelled;
   final int reclaimedBytes;

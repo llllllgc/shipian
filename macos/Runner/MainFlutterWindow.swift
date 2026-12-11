@@ -5,6 +5,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var scopedURLs: [String: URL] = [:]
   private var lifecycle: FlutterMethodChannel?
   private var settings: FlutterMethodChannel?
+  private var recycleChannel: FlutterMethodChannel?
   private var mayClose = false
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -44,6 +45,29 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     }
     lifecycle = FlutterMethodChannel(name: "shipian/lifecycle", binaryMessenger: flutterViewController.engine.binaryMessenger)
     settings = FlutterMethodChannel(name: "shipian/settings", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    let recycle = FlutterMethodChannel(name: "shipian/recycle", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    recycle.setMethodCallHandler { call, result in
+      guard call.method == "recycleFile" else { result(FlutterMethodNotImplemented); return }
+      guard let path = call.arguments as? String, path.hasPrefix("/") else {
+        result(FlutterError(code: "arguments", message: "源文件路径无效", details: nil)); return
+      }
+      let source = URL(fileURLWithPath: path, isDirectory: false)
+      DispatchQueue.global(qos: .userInitiated).async {
+        let response: FlutterError?
+        do {
+          let attributes = try FileManager.default.attributesOfItem(atPath: path)
+          guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw CocoaError(.fileWriteInvalidFileName)
+          }
+          try FileManager.default.trashItem(at: source, resultingItemURL: nil)
+          response = nil
+        } catch {
+          response = FlutterError(code: "recycle", message: error.localizedDescription, details: nil)
+        }
+        DispatchQueue.main.async { result(response) }
+      }
+    }
+    recycleChannel = recycle
     self.delegate = self
 
     super.awakeFromNib()

@@ -146,11 +146,19 @@ void main() {
       expect(find.text('继续归档'), findsNothing);
       await tester.tap(find.text('清理源文件').last);
       await tester.pumpAndSettle();
+      final trash = Platform.isMacOS ? '废纸篓' : '回收站';
+      final trashButton = find.widgetWithText(FilledButton, '移到$trash');
+      expect(tester.widget<FilledButton>(trashButton).onPressed, isNull);
+      await tester.tap(find.byType(CheckboxListTile));
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(trashButton).onPressed, isNotNull);
+      await tester.tap(find.text('永久删除'));
+      await tester.pumpAndSettle();
       final confirm = tester.widget<FilledButton>(
         find.widgetWithText(FilledButton, '删除 2 个源文件'),
       );
       expect(confirm.onPressed, isNull);
-      expect(find.textContaining('永久删除'), findsOneWidget);
+      expect(find.textContaining('确认永久删除'), findsOneWidget);
       await tester.tap(find.text('保留源文件'));
       await tester.pumpAndSettle();
       await tester.runAsync(() async {

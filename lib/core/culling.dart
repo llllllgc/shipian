@@ -62,6 +62,7 @@ class CullingSession {
     this.rawOnly = false,
     this.undoing = false,
     this.batchId,
+    this.organizationScope,
   }) : decisions = decisions ?? {},
        skippedRaw = skippedRaw ?? {};
   MatchPlan plan;
@@ -69,6 +70,8 @@ class CullingSession {
   // RAW-only sessions use the plan's primary file field for each RAW itself.
   final bool rawOnly;
   String? batchId;
+  // A null scope in a started session is a legacy whole-folder sort.
+  Set<String>? organizationScope;
   final Map<String, PickDecision> decisions;
   final Set<String> skippedRaw;
   final Map<String, CullMove> moved = {};
@@ -81,17 +84,25 @@ class CullingSession {
   ];
   String get root => plan.jpgRoot;
   int get processed => decisions.length;
+  bool get continuingOrganization => started && !finished && !undoing;
+  int get organizedCount =>
+      finished ? organizationScope?.length ?? plan.items.length : 0;
+  int get waitingCount => started
+      ? plan.items.length - (organizationScope?.length ?? plan.items.length)
+      : plan.items.length;
+  String get undoLabel => organizationScope == null ? '撤回本次整理' : '撤回全部整理';
   int count(PickDecision decision) =>
       decisions.values.where((d) => d == decision).length;
+  bool isRawEntry(MatchItem item) =>
+      rawExtensions.contains(p.extension(item.jpg.path).toLowerCase());
   PhotoFile? rawFor(MatchItem item) =>
       skippedRaw.contains(item.jpg.path) ? null : item.raw;
-  int get conflicts => plan.items
-      .where(
-        (i) =>
-            i.status == MatchStatus.conflict &&
-            !skippedRaw.contains(i.jpg.path),
-      )
-      .length;
+  bool hasConflict(MatchItem item) =>
+      item.status == MatchStatus.conflict &&
+      !skippedRaw.contains(item.jpg.path);
+  bool isLocked(MatchItem item) =>
+      started && (organizationScope?.contains(item.jpg.path) ?? true);
+  int get conflicts => plan.items.where(hasConflict).length;
   int get missing => plan.items
       .where((i) => i.candidates.isEmpty || skippedRaw.contains(i.jpg.path))
       .length;
@@ -104,27 +115,76 @@ class CullingSession {
     return raws.where((r) => !used.contains(r.path)).toList();
   }
 
+  // Add RAWs with no JPG candidate as independent photos. Existing candidate
+  // RAWs stay attached to their JPGs, even when a match is still unresolved.
+  void includeIndependentRaws() {
+    final referenced = {
+      for (final item in plan.items)
+        for (final raw in item.candidates) raw.path,
+    };
+    final independent = [
+      for (final raw in raws)
+        if (!referenced.contains(raw.path))
+          MatchItem(jpg: raw, candidates: [raw]),
+    ];
+    if (independent.isEmpty) return;
+    if (started) {
+      organizationScope ??= {for (final item in plan.items) item.jpg.path};
+    }
+    plan = MatchPlan(
+      jpgRoot: root,
+      rawRoot: plan.rawRoot,
+      items: [...plan.items, ...independent],
+      rawCount: plan.rawCount,
+    );
+  }
+
+  Set<String> get lockedRawPaths => {
+    for (final item in plan.items)
+      if (isLocked(item))
+        if (rawFor(item) case final raw?) raw.path,
+  };
+
+  Set<String> get readyPaths {
+    final blockedRaws = <String>{};
+    for (final item in plan.items) {
+      if (isLocked(item)) continue;
+      if (hasConflict(item)) {
+        blockedRaws.addAll(item.candidates.map((raw) => raw.path));
+      } else if (!decisions.containsKey(item.jpg.path)) {
+        final raw = rawFor(item);
+        if (raw != null) blockedRaws.add(raw.path);
+      }
+    }
+    return {
+      for (final item in plan.items)
+        if (!isLocked(item) &&
+            decisions.containsKey(item.jpg.path) &&
+            !hasConflict(item) &&
+            !blockedRaws.contains(rawFor(item)?.path))
+          item.jpg.path,
+    };
+  }
+
   String pathFor(PhotoFile file) => moved[file.path] == null
       ? file.path
       : p.join(root, moved[file.path]!.destination);
 
-  List<CullMove> get moves {
-    if (rawOnly) {
-      return [
-        for (final raw in raws)
-          CullMove(
-            raw,
-            p.join(
-              decisions[raw.path] == PickDecision.keep
-                  ? pickedRawFolder
-                  : rejectedRawFolder,
-              _mediaRelative(raw.relativePath),
-            ),
-          ),
-      ];
-    }
+  List<CullMove> get moves => movesFor(organizationScope);
+
+  List<CullMove> get pendingMoves => [
+    for (final move in moves)
+      if (!moved.containsKey(move.source.path) &&
+          !p.equals(move.source.path, p.join(root, move.destination)))
+        move,
+  ];
+
+  List<CullMove> movesFor(Set<String>? scope) {
+    final items = scope == null
+        ? plan.items
+        : plan.items.where((item) => scope.contains(item.jpg.path));
     final chosen = <String, bool>{};
-    for (final item in plan.items) {
+    for (final item in items) {
       final raw = rawFor(item);
       if (raw != null) {
         chosen[raw.path] =
@@ -142,11 +202,12 @@ class CullingSession {
               _mediaRelative(raw.relativePath),
             ),
           ),
-      for (final item in plan.items)
-        CullMove(
-          item.jpg,
-          p.join(allJpgFolder, _mediaRelative(item.jpg.relativePath)),
-        ),
+      for (final item in items)
+        if (!isRawEntry(item))
+          CullMove(
+            item.jpg,
+            p.join(allJpgFolder, _mediaRelative(item.jpg.relativePath)),
+          ),
     ];
   }
 
@@ -162,6 +223,8 @@ class CullingSession {
     'rawOnly': rawOnly,
     'undoing': undoing,
     'batchId': batchId,
+    if (organizationScope != null)
+      'organizationScope': organizationScope!.toList(),
   };
   factory CullingSession.fromJson(Object? value, String root) {
     final j = jsonMap(value);
@@ -180,6 +243,9 @@ class CullingSession {
       rawOnly: j['rawOnly'] as bool? ?? false,
       undoing: j['undoing'] as bool? ?? false,
       batchId: j['batchId'] as String?,
+      organizationScope: j['organizationScope'] == null
+          ? null
+          : Set<String>.from(j['organizationScope'] as List),
     );
     session.validate(root);
     return session;
@@ -198,7 +264,8 @@ class CullingSession {
         plan: plan,
       ),
     );
-    final jpgPaths = <String>{}, rawPaths = <String, PhotoFile>{};
+    final photoPaths = <String>{}, rawPaths = <String, PhotoFile>{};
+    final independentRaws = <String>{}, pairedRaws = <String>{};
     for (final raw in raws) {
       validatePhoto(raw, root);
       if (!rawExtensions.contains(p.extension(raw.path).toLowerCase()) ||
@@ -208,39 +275,54 @@ class CullingSession {
       rawPaths[raw.path] = raw;
     }
     for (final item in plan.items) {
-      if (!(rawOnly ? rawExtensions : {'.jpg', '.jpeg'}).contains(
-            p.extension(item.jpg.path).toLowerCase(),
-          ) ||
-          !jpgPaths.add(item.jpg.path)) {
-        throw const FormatException('JPG 记录无效');
+      final independent = isRawEntry(item);
+      if ((!independent &&
+              (rawOnly ||
+                  !{
+                    '.jpg',
+                    '.jpeg',
+                  }.contains(p.extension(item.jpg.path).toLowerCase()))) ||
+          !photoPaths.add(item.jpg.path)) {
+        throw const FormatException('照片记录无效');
       }
       for (final raw in item.candidates) {
         if (rawPaths[raw.path]?.size != raw.size ||
             rawPaths[raw.path]?.modifiedMicros != raw.modifiedMicros) {
           throw const FormatException('RAW 候选记录无效');
         }
+        if (!independent) pairedRaws.add(raw.path);
       }
-      if (rawOnly &&
+      if (independent &&
           (item.candidates.length != 1 ||
               item.raw?.path != item.jpg.path ||
+              skippedRaw.contains(item.jpg.path) ||
               rawPaths[item.jpg.path]?.size != item.jpg.size ||
               rawPaths[item.jpg.path]?.modifiedMicros !=
                   item.jpg.modifiedMicros)) {
         throw const FormatException('RAW 选片记录无效');
       }
+      if (independent) independentRaws.add(item.jpg.path);
     }
-    if ((rawOnly &&
-            (skippedRaw.isNotEmpty || jpgPaths.length != raws.length)) ||
+    final scope = organizationScope;
+    if ((scope != null &&
+            (!started || scope.isEmpty || !photoPaths.containsAll(scope))) ||
+        independentRaws.any(pairedRaws.contains) ||
+        (rawOnly &&
+            (skippedRaw.isNotEmpty || photoPaths.length != raws.length)) ||
         (undoing && !started) ||
         (batchId != null &&
             !RegExp(r'^[a-z0-9_-]{1,100}$').hasMatch(batchId!)) ||
-        decisions.keys.any((key) => !jpgPaths.contains(key)) ||
-        skippedRaw.any((key) => !jpgPaths.contains(key)) ||
+        decisions.keys.any((key) => !photoPaths.contains(key)) ||
+        skippedRaw.any((key) => !photoPaths.contains(key)) ||
         index < 0 ||
         index >= plan.items.length ||
         plan.rawCount != raws.length ||
         ((started || finished) &&
-            (decisions.length != plan.items.length || conflicts > 0))) {
+            plan.items.any(
+              (item) =>
+                  (scope == null || scope.contains(item.jpg.path)) &&
+                  (!decisions.containsKey(item.jpg.path) || hasConflict(item)),
+            ))) {
       throw const FormatException('选片状态无效');
     }
   }
@@ -287,12 +369,7 @@ Future<CullingSession> scanCullingFolder(
     byName.putIfAbsent(nameKey(raw.path), () => []).add(raw);
   }
   final items = <MatchItem>[];
-  final rawOnly = jpgs.isEmpty;
-  for (final jpg in rawOnly ? raws : jpgs) {
-    if (rawOnly) {
-      items.add(MatchItem(jpg: jpg, candidates: [jpg]));
-      continue;
-    }
+  for (final jpg in jpgs) {
     final candidates = byName[nameKey(jpg.path)] ?? [];
     final parent = _pathKey(p.dirname(_mediaRelative(jpg.relativePath)));
     final local = candidates
@@ -313,8 +390,8 @@ Future<CullingSession> scanCullingFolder(
       rawCount: raws.length,
     ),
     raws: raws,
-    rawOnly: rawOnly,
-  );
+    rawOnly: jpgs.isEmpty,
+  )..includeIndependentRaws();
 }
 
 class CullingStore {
@@ -473,7 +550,7 @@ class CullingOrganizer {
   ) async {
     final expected = {for (final move in session.moves) move.source.path: move};
     final recorded = await store.readMoves(session.batchId);
-    session.moved.clear();
+    final recovered = <String, CullMove>{};
     if (!session.started && recorded.isNotEmpty) {
       if (session.processed != session.plan.items.length ||
           session.conflicts > 0) {
@@ -512,7 +589,7 @@ class CullingOrganizer {
           targetType == FileSystemEntityType.file &&
           p.equals(await File(target).resolveSymbolicLinks(), target) &&
           await hashFile(File(target), token) == move.sha256) {
-        session.moved[move.source.path] = move;
+        recovered[move.source.path] = move;
       } else if (sourceType == FileSystemEntityType.file &&
           targetType == FileSystemEntityType.notFound) {
         await checkSnapshot(move.source, session.root);
@@ -523,6 +600,9 @@ class CullingOrganizer {
         throw FileSystemException('整理记录无法核对，请检查源文件和目标文件', move.source.path);
       }
     }
+    session.moved
+      ..clear()
+      ..addAll(recovered);
     if (session.undoing && session.moved.isEmpty) {
       _finishUndo(session);
     } else if (session.started) {
@@ -544,23 +624,36 @@ class CullingOrganizer {
   }) async {
     session.validate(session.root);
     if (session.undoing) throw const FormatException('请先继续撤回本次整理');
-    if (session.processed != session.plan.items.length ||
-        session.conflicts > 0) {
-      throw const FormatException('请先处理全部照片和 RAW 重名候选');
-    }
+    final resuming = session.continuingOrganization;
     await recover(session, store, token);
     if (session.undoing) throw const FormatException('请先继续撤回本次整理');
-    final moves = session.moves;
+    if ((resuming && session.finished) ||
+        session.organizedCount == session.plan.items.length) {
+      await store.save(session);
+      return;
+    }
+    final starting = !session.continuingOrganization;
+    final ready = starting ? session.readyPaths : const <String>{};
+    if (starting && ready.isEmpty) {
+      throw const FormatException('请先标记照片并确认 RAW 匹配');
+    }
+    final scope = starting
+        ? {...?session.organizationScope, ...ready}
+        : session.organizationScope;
+    final scopedMoves = session.movesFor(scope);
+    final moves = starting ? session.movesFor(ready) : session.pendingMoves;
     final targets = <String>{};
-    // Check the whole batch before the first media file is moved.
-    for (final move in moves) {
+    for (final move in scopedMoves) {
       token.check();
       validateRelative(move.destination);
       if (!targets.add(_pathKey(move.destination))) {
         throw const FormatException('整理后的文件名冲突');
       }
+    }
+    // Verify all new sources and destinations before moving any files.
+    for (final move in moves) {
+      token.check();
       await _parent(session.root, p.dirname(move.destination), create: false);
-      if (session.moved.containsKey(move.source.path)) continue;
       await checkSnapshot(move.source, session.root);
       final target = p.join(session.root, move.destination);
       if (!p.equals(move.source.path, target) &&
@@ -570,7 +663,16 @@ class CullingOrganizer {
       }
     }
     session.started = true;
+    session.finished = false;
+    if (starting &&
+        (session.organizationScope != null ||
+            ready.length < session.plan.items.length)) {
+      session.organizationScope = scope;
+    }
     await store.save(session);
+    // A partial scope cannot be inferred from the whole-folder journal. Make
+    // the scoped checkpoint durable in both copies before the first move.
+    if (session.organizationScope != null) await store.save(session);
     for (final folder in session.folders) {
       await _parent(session.root, folder, create: true);
     }
@@ -691,6 +793,7 @@ class CullingOrganizer {
     session.started = false;
     session.finished = false;
     session.undoing = false;
+    session.organizationScope = null;
     session.moved.clear();
     session.batchId = taskId();
   }

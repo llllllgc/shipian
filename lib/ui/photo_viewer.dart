@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/models.dart';
 import '../core/photo_preview.dart';
+import '../core/culling.dart';
 
 class PhotoPreview extends StatefulWidget {
   const PhotoPreview({
@@ -119,6 +120,13 @@ Future<void> showPhotoViewer(
   required PhotoPreviewService service,
   List<PreviewEntry> entries = const [],
   int initialIndex = 0,
+  ValueChanged<int>? onSelect,
+  PickDecision? Function(int)? decisionAt,
+  bool Function(int)? canDecideAt,
+  void Function(int, PickDecision?)? onDecide,
+  PreviewEntry? Function(int)? rawAt,
+  bool preferRaw = false,
+  ValueChanged<bool>? onRawModeChanged,
 }) => showDialog<void>(
   context: context,
   barrierDismissible: false,
@@ -126,6 +134,13 @@ Future<void> showPhotoViewer(
     service: service,
     entries: entries,
     initialIndex: initialIndex,
+    onSelect: onSelect,
+    decisionAt: decisionAt,
+    canDecideAt: canDecideAt,
+    onDecide: onDecide,
+    rawAt: rawAt,
+    preferRaw: preferRaw,
+    onRawModeChanged: onRawModeChanged,
   ),
 );
 
@@ -135,10 +150,24 @@ class PhotoViewer extends StatefulWidget {
     required this.service,
     this.entries = const [],
     this.initialIndex = 0,
+    this.onSelect,
+    this.decisionAt,
+    this.canDecideAt,
+    this.onDecide,
+    this.rawAt,
+    this.preferRaw = false,
+    this.onRawModeChanged,
   });
   final PhotoPreviewService service;
   final List<PreviewEntry> entries;
   final int initialIndex;
+  final ValueChanged<int>? onSelect;
+  final PickDecision? Function(int)? decisionAt;
+  final bool Function(int)? canDecideAt;
+  final void Function(int, PickDecision?)? onDecide;
+  final PreviewEntry? Function(int)? rawAt;
+  final bool preferRaw;
+  final ValueChanged<bool>? onRawModeChanged;
   @override
   State<PhotoViewer> createState() => _PhotoViewerState();
 }
@@ -155,6 +184,22 @@ class _PhotoViewerState extends State<PhotoViewer> {
   bool picking = false;
   int generation = 0;
   String? error;
+  late bool preferRaw = widget.preferRaw;
+  bool get canDecide =>
+      !picking &&
+      entries.isNotEmpty &&
+      widget.onDecide != null &&
+      (widget.canDecideAt?.call(index) ?? true);
+
+  PreviewEntry entryAt(int position) =>
+      (preferRaw ? widget.rawAt?.call(position) : null) ?? entries[position];
+
+  void decide(PickDecision? value) {
+    if (!canDecide) return;
+    setState(() => widget.onDecide!(index, value));
+    focus.requestFocus();
+  }
+
   @override
   void dispose() {
     scan?.cancelled = true;
@@ -172,6 +217,7 @@ class _PhotoViewerState extends State<PhotoViewer> {
       index = next;
       transform.value = Matrix4.identity();
     });
+    widget.onSelect?.call(next);
     focus.requestFocus();
     if (strip.hasClients) {
       final position =
@@ -261,15 +307,41 @@ class _PhotoViewerState extends State<PhotoViewer> {
 
   @override
   Widget build(BuildContext context) {
-    final entry = entries.isEmpty ? null : entries[index];
+    final entry = entries.isEmpty ? null : entryAt(index);
+    final decision = entry == null ? null : widget.decisionAt?.call(index);
     final view = Shortcuts(
-      shortcuts: const {
-        SingleActivator(LogicalKeyboardKey.arrowLeft): _MovePhoto(-1),
-        SingleActivator(LogicalKeyboardKey.arrowRight): _MovePhoto(1),
-        SingleActivator(LogicalKeyboardKey.escape): DismissIntent(),
+      shortcuts: {
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): const _MovePhoto(
+          -1,
+        ),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): const _MovePhoto(
+          1,
+        ),
+        const SingleActivator(LogicalKeyboardKey.escape): const DismissIntent(),
+        if (widget.onDecide != null) ...const {
+          SingleActivator(LogicalKeyboardKey.digit1): _MarkPhoto(
+            PickDecision.keep,
+          ),
+          SingleActivator(LogicalKeyboardKey.keyP): _MarkPhoto(
+            PickDecision.keep,
+          ),
+          SingleActivator(LogicalKeyboardKey.digit2): _MarkPhoto(
+            PickDecision.reject,
+          ),
+          SingleActivator(LogicalKeyboardKey.keyX): _MarkPhoto(
+            PickDecision.reject,
+          ),
+          SingleActivator(LogicalKeyboardKey.keyU): _MarkPhoto(null),
+        },
       },
       child: Actions(
         actions: {
+          _MarkPhoto: CallbackAction<_MarkPhoto>(
+            onInvoke: (intent) {
+              decide(intent.decision);
+              return null;
+            },
+          ),
           _MovePhoto: CallbackAction<_MovePhoto>(
             onInvoke: (intent) {
               select(index + intent.delta);
@@ -316,23 +388,27 @@ class _PhotoViewerState extends State<PhotoViewer> {
                     ),
                     child: Row(
                       children: [
-                        PopupMenuButton<String>(
-                          tooltip: '打开图片',
-                          enabled: !picking,
-                          onSelected: open,
-                          icon: const Icon(Icons.folder_open_outlined),
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(value: 'files', child: Text('打开图片')),
-                            PopupMenuItem(
-                              value: 'folder',
-                              child: Text('打开文件夹'),
-                            ),
-                            PopupMenuItem(
-                              value: 'clear',
-                              child: Text('清理预览缓存'),
-                            ),
-                          ],
-                        ),
+                        if (widget.onDecide == null)
+                          PopupMenuButton<String>(
+                            tooltip: '打开图片',
+                            enabled: !picking,
+                            onSelected: open,
+                            icon: const Icon(Icons.folder_open_outlined),
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(
+                                value: 'files',
+                                child: Text('打开图片'),
+                              ),
+                              PopupMenuItem(
+                                value: 'folder',
+                                child: Text('打开文件夹'),
+                              ),
+                              PopupMenuItem(
+                                value: 'clear',
+                                child: Text('清理预览缓存'),
+                              ),
+                            ],
+                          ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
@@ -345,7 +421,21 @@ class _PhotoViewerState extends State<PhotoViewer> {
                             ),
                           ),
                         ),
-                        if (entry?.isRaw == true)
+                        if (entry != null && widget.rawAt?.call(index) != null)
+                          TextButton(
+                            onPressed: () {
+                              setState(() {
+                                preferRaw = !preferRaw;
+                                transform.value = Matrix4.identity();
+                              });
+                              widget.onRawModeChanged?.call(preferRaw);
+                              focus.requestFocus();
+                            },
+                            child: Text(
+                              preferRaw ? 'RAW · 切换 JPG' : 'JPG · 切换 RAW',
+                            ),
+                          )
+                        else if (entry?.isRaw == true)
                           const Padding(
                             padding: EdgeInsets.symmetric(horizontal: 12),
                             child: Text(
@@ -385,6 +475,45 @@ class _PhotoViewerState extends State<PhotoViewer> {
                       ],
                     ),
                   ),
+                  if (entry != null && widget.onDecide != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              switch (decision) {
+                                PickDecision.keep => '已保留',
+                                PickDecision.reject => '已标记不要',
+                                null => '未决定',
+                              },
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: canDecide
+                                ? () => decide(PickDecision.keep)
+                                : null,
+                            child: const Text('保留（P）'),
+                          ),
+                          TextButton(
+                            onPressed: canDecide
+                                ? () => decide(PickDecision.reject)
+                                : null,
+                            child: const Text('不要（X）'),
+                          ),
+                          TextButton(
+                            onPressed: canDecide && decision != null
+                                ? () => decide(null)
+                                : null,
+                            child: const Text('恢复未决定（U）'),
+                          ),
+                        ],
+                      ),
+                    ),
                   if (error != null)
                     Padding(
                       padding: const EdgeInsets.all(8),
@@ -529,8 +658,8 @@ class _PhotoViewerState extends State<PhotoViewer> {
     return AdjacentPhotoPreloader(
       service: widget.service,
       entries: [
-        if (!picking && index > 0 && index < entries.length) entries[index - 1],
-        if (!picking && index + 1 < entries.length) entries[index + 1],
+        if (!picking && index > 0 && index < entries.length) entryAt(index - 1),
+        if (!picking && index + 1 < entries.length) entryAt(index + 1),
       ],
       child: view,
     );
@@ -540,4 +669,9 @@ class _PhotoViewerState extends State<PhotoViewer> {
 class _MovePhoto extends Intent {
   const _MovePhoto(this.delta);
   final int delta;
+}
+
+class _MarkPhoto extends Intent {
+  const _MarkPhoto(this.decision);
+  final PickDecision? decision;
 }

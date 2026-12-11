@@ -13,6 +13,7 @@ import 'core/task_recovery.dart';
 import 'core/task_snapshot.dart';
 import 'core/task_store.dart';
 import 'platform/folder_access.dart';
+import 'platform/recycle_bin.dart';
 
 enum TaskPhase {
   idle,
@@ -467,13 +468,15 @@ class PickerController extends ChangeNotifier {
     });
   }
 
-  Future<void> cleanSources() async {
+  Future<void> cleanSources({CleanupMode mode = CleanupMode.permanent}) async {
     if (!canClean) return;
     await _run(TaskPhase.cleaning, (token) async {
       final latest = await SourceCleanup().clean(
         plan: plan!,
         archive: result!,
         token: token,
+        mode: mode,
+        moveToTrash: recycleSourceFile,
         alreadyDeleted: removedSources,
         onProgress: (value) {
           progress = value;
@@ -481,6 +484,9 @@ class PickerController extends ChangeNotifier {
         },
       );
       final deleted = {...?cleanup?.deleted, ...latest.deleted};
+      final trashed = {...?cleanup?.trashed}
+        ..removeAll(latest.deleted)
+        ..addAll(latest.trashed);
       // A cleaned source that has just been restored and cleaned again is no
       // longer a completed restoration.
       final restored = {...?restoration?.restored}
@@ -495,19 +501,22 @@ class PickerController extends ChangeNotifier {
       }
       cleanup = CleanupResult(
         deleted: deleted.toList(),
+        trashed: trashed.toList(),
         failures: latest.failures,
         cancelled: latest.cancelled,
-        reclaimedBytes: deleted.fold(
-          0,
-          (sum, path) =>
-              sum +
-              (result!.receipts
-                      .where((r) => r.source.path == path)
-                      .firstOrNull
-                      ?.source
-                      .size ??
-                  0),
-        ),
+        reclaimedBytes: deleted
+            .where((path) => !trashed.contains(path))
+            .fold(
+              0,
+              (sum, path) =>
+                  sum +
+                  (result!.receipts
+                          .where((r) => r.source.path == path)
+                          .firstOrNull
+                          ?.source
+                          .size ??
+                      0),
+            ),
         error: latest.error,
       );
     });

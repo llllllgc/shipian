@@ -1,7 +1,7 @@
 name: raw_jpg_picker
 description: 拾片 — JPG / RAW 选片、并排对比与原地整理。
 publish_to: none
-version: 0.6.1+9
+version: 0.7.0+10
 
 environment:
   sdk: ^3.10.0

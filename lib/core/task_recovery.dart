@@ -121,34 +121,41 @@ class TaskRecovery {
       }
     }
     final deleted = {...?task.cleanup?.deleted};
-    final deleteIntents = <String>{};
-    final deletionIntentTimes = <String, DateTime>{};
+    final trashed = {...?task.cleanup?.trashed};
+    final deleteIntents = <String, (DateTime, bool)>{};
     final lastDeletedAt = <String, DateTime>{};
+    void noteDeletion(String path, DateTime time, bool toTrash) {
+      final previous = lastDeletedAt[path];
+      if (previous != null && previous.isAfter(time)) return;
+      deleted.add(path);
+      lastDeletedAt[path] = time;
+      if (toTrash) {
+        trashed.add(path);
+      } else {
+        trashed.remove(path);
+      }
+    }
+
     await for (final row in journalRows(File(p.join(root, '源文件清理记录.jsonl')))) {
       final path = row['source'];
       if (row['status'] == 'deleting' || row['status'] == 'deleted') {
         if (path is! String || !receipts.containsKey(path)) {
           throw const FormatException('清理日志超出任务范围');
         }
+        final time =
+            DateTime.tryParse(row['time'] as String? ?? '') ??
+            DateTime.fromMillisecondsSinceEpoch(0);
+        final toTrash = row['mode'] == CleanupMode.trash.name;
         if (row['status'] == 'deleted') {
-          deleted.add(path);
-          final time =
-              DateTime.tryParse(row['time'] as String? ?? '') ??
-              DateTime.fromMillisecondsSinceEpoch(0);
-          if (lastDeletedAt[path] == null ||
-              time.isAfter(lastDeletedAt[path]!)) {
-            lastDeletedAt[path] = time;
-          }
+          noteDeletion(path, time, toTrash);
         } else {
-          deleteIntents.add(path);
-          deletionIntentTimes[path] =
-              DateTime.tryParse(row['time'] as String? ?? '') ??
-              DateTime.fromMillisecondsSinceEpoch(0);
+          deleteIntents[path] = (time, toTrash);
         }
       }
     }
-    for (final path in deleteIntents) {
-      final intendedAt = deletionIntentTimes[path]!;
+    for (final entry in deleteIntents.entries) {
+      final path = entry.key;
+      final (intendedAt, toTrash) = entry.value;
       if (lastDeletedAt[path] != null &&
           !intendedAt.isAfter(lastDeletedAt[path]!)) {
         continue;
@@ -162,11 +169,7 @@ class TaskRecovery {
       if (await FileSystemEntity.type(path, followLinks: false) ==
               FileSystemEntityType.notFound &&
           await _validCopy(root, receipts[path]!, token)) {
-        deleted.add(path);
-        final time = deletionIntentTimes[path]!;
-        if (lastDeletedAt[path] == null || time.isAfter(lastDeletedAt[path]!)) {
-          lastDeletedAt[path] = time;
-        }
+        noteDeletion(path, intendedAt, toTrash);
       }
     }
     final restored = {...?task.restore?.restored};
@@ -285,12 +288,12 @@ class TaskRecovery {
           ? task.cleanup
           : CleanupResult(
               deleted: deleted.toList(),
+              trashed: trashed.toList(),
               failures: task.cleanup?.failures ?? {},
               cancelled: false,
-              reclaimedBytes: deleted.fold(
-                0,
-                (sum, path) => sum + receipts[path]!.source.size,
-              ),
+              reclaimedBytes: deleted
+                  .where((path) => !trashed.contains(path))
+                  .fold(0, (sum, path) => sum + receipts[path]!.source.size),
             ),
       restore: restored.isEmpty
           ? task.restore

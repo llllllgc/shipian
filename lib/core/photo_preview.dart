@@ -91,6 +91,7 @@ class PhotoPreviewService {
   final int maxCacheBytes;
   final _jobs = Queue<_PreviewJob>();
   _PreviewJob? _active;
+  CancellationToken? _activeAttempt;
   bool _closed = false, _working = false;
   Future<void>? _worker;
   Future<Directory>? _cache;
@@ -105,6 +106,17 @@ class PhotoPreviewService {
     if (!entry.isRaw) return _raster(entry.path, token);
     final job = _PreviewJob(entry, token, thumbnail, fullResolution);
     _jobs.add(job);
+    final active = _active;
+    if (!thumbnail &&
+        !token.cancelled &&
+        active != null &&
+        active.thumbnail &&
+        (active.entry.path != entry.path ||
+            active.fullResolution != fullResolution)) {
+      // Pause an unrelated speculative decode so the visible photo can load.
+      // Its original request can still complete when the queue is idle again.
+      _activeAttempt?.cancelled = true;
+    }
     if (!_working) {
       _working = true;
       _worker = Future<void>.microtask(_drain);
@@ -131,20 +143,24 @@ class PhotoPreviewService {
         );
         _jobs.remove(job);
         _active = job;
+        final attempt = _activeAttempt = CancellationToken(parent: job.token);
         try {
-          job.token.check();
+          attempt.check();
           if (_closed) throw TaskCancelled();
           job.done.complete(
-            await _raw(
-              job.entry,
-              job.token,
-              fullResolution: job.fullResolution,
-            ),
+            await _raw(job.entry, attempt, fullResolution: job.fullResolution),
           );
+        } on TaskCancelled catch (error, trace) {
+          if (attempt.cancelled && !job.token.cancelled && !_closed) {
+            _jobs.addFirst(job);
+          } else {
+            job.done.completeError(error, trace);
+          }
         } catch (error, trace) {
           job.done.completeError(error, trace);
         } finally {
           _active = null;
+          _activeAttempt = null;
         }
       }
     } finally {
