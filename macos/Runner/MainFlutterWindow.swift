@@ -4,6 +4,7 @@ import FlutterMacOS
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var scopedURLs: [String: URL] = [:]
   private var lifecycle: FlutterMethodChannel?
+  private var settings: FlutterMethodChannel?
   private var mayClose = false
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -42,9 +43,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       } catch { result(FlutterError(code: "folderAccess", message: error.localizedDescription, details: nil)) }
     }
     lifecycle = FlutterMethodChannel(name: "shipian/lifecycle", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    settings = FlutterMethodChannel(name: "shipian/settings", binaryMessenger: flutterViewController.engine.binaryMessenger)
     self.delegate = self
 
     super.awakeFromNib()
+  }
+
+  @IBAction func openSettings(_ sender: Any?) {
+    settings?.invokeMethod("openSettings", arguments: nil)
   }
 
   func prepareToClose(_ completion: @escaping (Bool) -> Void) {

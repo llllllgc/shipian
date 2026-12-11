@@ -1,10 +1,25 @@
-# 拾片 0.6.0
+# 拾片 0.6.1
 
 从 JPG / RAW 混合文件夹或纯 RAW 文件夹看图选片，再原地分组整理。支持并排对比和原图细节检查，选片整理与匹配归档共用中央照片预览。
 
 拾片仅限个人非商业用途免费使用。处理付费订单或供公司使用须另行取得书面授权。
 
-[下载 macOS 版](https://github.com/llllllgc/shipian/releases/download/v0.6.0/Shipian-0.6.0-macOS.zip) · [下载 Windows x64 版](https://github.com/llllllgc/shipian/releases/download/v0.6.0/Shipian-0.6.0-Windows-x64.zip) · [更新说明](https://github.com/llllllgc/shipian/releases/tag/v0.6.0) · [从源码构建](#开发与打包) · [完整使用许可](LICENSE)
+[下载 macOS 版](https://github.com/llllllgc/shipian/releases/download/v0.6.1/Shipian-0.6.1-macOS.zip) · [下载 Windows x64 版](https://github.com/llllllgc/shipian/releases/download/v0.6.1/Shipian-0.6.1-Windows-x64.zip) · [更新说明](https://github.com/llllllgc/shipian/releases/tag/v0.6.1) · [从源码构建](#开发与打包) · [完整使用许可](LICENSE)
+
+## 首次设置
+
+首次启动会显示选片偏好，保存后再次启动直接进入工作区。侧栏“设置”、Mac 菜单“设置…”或 ⌘, / Ctrl+, 可随时修改并保存到这台电脑。
+
+| 选项 | 默认 | 效果 |
+| --- | --- | --- |
+| 标记后自动前进 | 开启 | 在全部照片中标记后，前进到下一张未决定照片。 |
+| 预读相邻照片 | 开启 | 提前准备前后各一张照片，在后台生成预览。 |
+| 短暂保留原图细节 | 开启 | 在内存预算内最多保留十秒，切图后释放。 |
+| 对比时同步缩放 | 开启 | 两张照片同步缩放和拖动，关闭后可分别查看。 |
+| 显示照片操作提示 | 开启 | 鼠标移入照片时显示空格操作提示。 |
+| 整理后打开已选 RAW | 关闭 | 本次整理成功后打开已选 RAW 文件夹。 |
+
+设置保存有上一版备份，退出时等待进行中的设置写入完成。侧栏筛选排除当前照片时，会定位到其他可见结果。
 
 ## 首页选片
 
@@ -125,7 +140,7 @@ Windows x64：
 powershell -ExecutionPolicy Bypass -File tool/build_windows.ps1
 ```
 
-当前已完成 120 项自动测试。覆盖单文件夹关联、保留/不要/撤销、未决定阻断、全部 JPG 集中移动、RAW 分组、重名保护、整理取消与恢复、记录备份、自动恢复及两种窗口尺寸。包含可解码的合成 DNG 转 JPG / PNG 和 RAW 预览、方向旋转、中文路径、缓存复用与淘汰、预览取消、同名保护、进程终止、失败隔离、源变化保护和归档清理后访问。测试 DNG 由 tool/make_test_dng.py 生成，不使用个人照片。新增覆盖纯 RAW 选片、固定参考照片与同步浏览、去向预览与界面撤回、同名和内容变化保护、多轮撤回及中断恢复。Mac 原生验收记录见 验证记录.md。
+当前已完成 128 项自动测试。覆盖单文件夹关联、保留/不要/撤销、未决定阻断、全部 JPG 集中移动、RAW 分组、重名保护、整理取消与恢复、记录备份、自动恢复及两种窗口尺寸。包含可解码的合成 DNG 转 JPG / PNG 和 RAW 预览、方向旋转、中文路径、缓存复用与淘汰、预览取消、同名保护、进程终止、失败隔离、源变化保护和归档清理后访问。测试 DNG 由 tool/make_test_dng.py 生成，不使用个人照片。新增覆盖纯 RAW 选片、固定参考照片与同步浏览、去向预览与界面撤回、同名和内容变化保护、多轮撤回及中断恢复。设置覆盖首次提示、重启恢复、备份恢复、保存失败、顺序写入、预读开关、细节缓存失效、独立缩放和整理后打开目录。Mac 原生验收记录见 验证记录.md。
 
 GitHub Actions 分别在 macOS 和 Windows 上构建、测试并打包，Release 附带 SHA256SUMS.txt。macOS 包采用 ad-hoc 签名，尚无 Developer ID 外部分发签名与公证。Windows x64 包完整解压后运行 raw_jpg_picker.exe，DLL 和 data 目录需一并保留。
 

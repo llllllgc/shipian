@@ -16,11 +16,18 @@ import 'workbench.dart';
 import 'workspace.dart';
 import 'photo_stage.dart';
 import '../core/models.dart';
+import 'user_settings.dart';
 
 class CullingHome extends StatefulWidget {
-  const CullingHome({super.key, this.controller, this.legacyController});
+  const CullingHome({
+    super.key,
+    this.controller,
+    this.legacyController,
+    this.onOpenFolder,
+  });
   final CullingController? controller;
   final PickerController? legacyController;
+  final Future<void> Function(String path)? onOpenFolder;
   @override
   State<CullingHome> createState() => _CullingHomeState();
 }
@@ -60,6 +67,12 @@ class _CullingHomeState extends State<CullingHome> {
     if (!mounted) return;
     if (model.busy || reference == null) referenceSource = null;
     setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    model.autoAdvance = UserSettingsScope.valuesOf(context).autoAdvance;
   }
 
   void compare() {
@@ -284,6 +297,13 @@ class _CullingHomeState extends State<CullingHome> {
     try {
       final yes = await showCullingPreview(context, model.session!);
       if (yes == true && mounted) await model.organize();
+      if (yes == true &&
+          mounted &&
+          model.error == null &&
+          model.session!.finished &&
+          UserSettingsScope.valuesOf(context).openSelectedFolder) {
+        await openFolder(pickedRawFolder);
+      }
     } finally {
       if (mounted) setState(() => picking = false);
     }
@@ -312,9 +332,13 @@ class _CullingHomeState extends State<CullingHome> {
     if (root == null) return;
     final path = p.join(root, name);
     try {
-      await Process.run(Platform.isMacOS ? '/usr/bin/open' : 'explorer.exe', [
-        path,
-      ]);
+      if (widget.onOpenFolder != null) {
+        await widget.onOpenFolder!(path);
+      } else {
+        await Process.run(Platform.isMacOS ? '/usr/bin/open' : 'explorer.exe', [
+          path,
+        ]);
+      }
     } catch (_) {
       await Clipboard.setData(ClipboardData(text: path));
       if (mounted) message('文件夹路径已复制');

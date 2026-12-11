@@ -1,9 +1,13 @@
 import 'dart:ui' as ui;
+import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/models.dart';
 import '../core/photo_preview.dart';
 import 'palette.dart';
+import 'user_settings.dart';
+import '../user_settings.dart';
 
 /// A temporary, one-source-pixel-per-display-pixel view of the hovered photo.
 /// The fitted preview remains mounted while the original is loading.
@@ -30,6 +34,10 @@ class _PhotoInspectionState extends State<PhotoInspection>
   Offset pointer = Offset.zero;
   CancellationToken? token;
   ui.Image? detail;
+  bool detailReady = false;
+  Timer? cacheExpiry;
+  (String, int, int)? cachedSource;
+  UserPreferences preferences = const UserPreferences();
   String? error;
 
   @override
@@ -46,6 +54,13 @@ class _PhotoInspectionState extends State<PhotoInspection>
         oldWidget.service != widget.service) {
       clear();
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    preferences = UserSettingsScope.valuesOf(context);
+    if (!preferences.keepDetailCache && !held) dropDetail();
   }
 
   @override
@@ -69,15 +84,39 @@ class _PhotoInspectionState extends State<PhotoInspection>
   void clear() {
     token?.cancelled = true;
     token = null;
-    detail?.dispose();
-    detail = null;
+    dropDetail();
     held = false;
     error = null;
   }
 
+  void dropDetail() {
+    cacheExpiry?.cancel();
+    cacheExpiry = null;
+    detail?.dispose();
+    detail = null;
+    detailReady = false;
+    cachedSource = null;
+  }
+
   void stop() {
     if (!held) return;
-    setState(clear);
+    setState(() {
+      token?.cancelled = true;
+      token = null;
+      held = false;
+      error = null;
+      if (preferences.keepDetailCache &&
+          detailReady &&
+          detail != null &&
+          detail!.width * detail!.height * 4 <= 128 * 1024 * 1024) {
+        cacheExpiry?.cancel();
+        cacheExpiry = Timer(const Duration(seconds: 10), () {
+          if (mounted && !held) setState(dropDetail);
+        });
+      } else {
+        dropDetail();
+      }
+    });
     widget.transform.value = Matrix4.identity();
   }
 
@@ -102,7 +141,11 @@ class _PhotoInspectionState extends State<PhotoInspection>
         keyboard.isAltPressed) {
       return KeyEventResult.ignored;
     }
-    setState(() => held = true);
+    cacheExpiry?.cancel();
+    setState(() {
+      held = true;
+      detailReady = false;
+    });
     loadDetail();
     return KeyEventResult.handled;
   }
@@ -112,6 +155,20 @@ class _PhotoInspectionState extends State<PhotoInspection>
     token = request;
     ui.Image? image;
     try {
+      final source = File(widget.entry.path);
+      if (await FileSystemEntity.type(source.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw const FormatException('图片不存在或无法读取');
+      }
+      final real = await source.resolveSymbolicLinks();
+      final stat = await source.stat();
+      request.check();
+      final signature = (real, stat.size, stat.modified.microsecondsSinceEpoch);
+      if (detail != null && cachedSource == signature) {
+        if (mounted && token == request) setState(() => detailReady = true);
+        return;
+      }
+      dropDetail();
       final file = await widget.service.load(
         widget.entry,
         request,
@@ -126,8 +183,21 @@ class _PhotoInspectionState extends State<PhotoInspection>
         codec.dispose();
       }
       request.check();
+      final after = await source.stat();
+      if ((
+            await source.resolveSymbolicLinks(),
+            after.size,
+            after.modified.microsecondsSinceEpoch,
+          ) !=
+          signature) {
+        throw const FormatException('图片已变化，请重新打开');
+      }
       if (!mounted || token != request) return;
-      setState(() => detail = image);
+      setState(() {
+        detail = image;
+        detailReady = true;
+        cachedSource = signature;
+      });
       image = null; // The widget now owns the decoded image.
     } on TaskCancelled {
       // Releasing Space, switching photos or closing ends this request.
@@ -186,7 +256,7 @@ class _PhotoInspectionState extends State<PhotoInspection>
           clipBehavior: Clip.hardEdge,
           children: [
             IgnorePointer(ignoring: held, child: widget.child),
-            if (detail != null) ...[
+            if (held && detailReady && detail != null) ...[
               const ColoredBox(color: Palette.canvas),
               Positioned.fromRect(
                 rect: detailRect(viewport, ratio),
@@ -199,7 +269,7 @@ class _PhotoInspectionState extends State<PhotoInspection>
                 ),
               ),
             ],
-            if (hovered || held)
+            if ((hovered && preferences.showHints) || held)
               Positioned(
                 left: 12,
                 bottom: 12,
@@ -220,7 +290,7 @@ class _PhotoInspectionState extends State<PhotoInspection>
                             ? '按住空格查看原图细节'
                             : error != null
                             ? '无法载入原图细节，松开空格继续浏览'
-                            : detail == null
+                            : !detailReady
                             ? '正在载入原图细节…'
                             : '原图 100%',
                         style: const TextStyle(

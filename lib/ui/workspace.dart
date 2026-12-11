@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'palette.dart';
+import 'user_settings.dart';
 
 enum WorkspaceMode {
   culling('选片整理', Icons.photo_library_outlined),
@@ -78,6 +79,14 @@ class WorkspaceFrame extends StatelessWidget {
               const Divider(),
               const SizedBox(height: 6),
               tools,
+              if (UserSettingsScope.controllerOf(context) != null)
+                SidebarRow(
+                  label: '设置',
+                  icon: Icons.settings_outlined,
+                  tooltip: '设置（⌘, / Ctrl+,）',
+                  onTap: () =>
+                      Actions.invoke(context, const OpenSettingsIntent()),
+                ),
             ],
           ),
         ),

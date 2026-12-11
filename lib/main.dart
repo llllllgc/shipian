@@ -7,6 +7,9 @@ import 'culling_controller.dart';
 import 'core/task_store.dart';
 import 'platform/folder_access.dart';
 import 'platform/desktop_lifecycle.dart';
+import 'user_settings.dart';
+import 'ui/user_settings.dart';
+import 'package:flutter/services.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -15,23 +18,109 @@ Future<void> main() async {
     folderAccess: FolderAccess(),
   );
   final culling = await CullingController.open();
-  attachDesktopLifecycle(controller, culling: culling);
-  runApp(RawPickerApp(controller: controller, cullingController: culling));
+  final settings = await UserSettingsController.open();
+  attachDesktopLifecycle(controller, culling: culling, settings: settings);
+  runApp(
+    RawPickerApp(
+      controller: controller,
+      cullingController: culling,
+      settingsController: settings,
+    ),
+  );
   unawaited(culling.initialize());
 }
 
-class RawPickerApp extends StatelessWidget {
-  const RawPickerApp({super.key, this.controller, this.cullingController});
+class RawPickerApp extends StatefulWidget {
+  const RawPickerApp({
+    super.key,
+    this.controller,
+    this.cullingController,
+    this.settingsController,
+  });
   final PickerController? controller;
   final CullingController? cullingController;
+  final UserSettingsController? settingsController;
   @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: '拾片',
-    debugShowCheckedModeBanner: false,
-    theme: Palette.theme,
-    home: CullingHome(
-      controller: cullingController,
-      legacyController: controller,
+  State<RawPickerApp> createState() => _RawPickerAppState();
+}
+
+class _RawPickerAppState extends State<RawPickerApp> {
+  static const settingsChannel = MethodChannel('shipian/settings');
+  final navigator = GlobalKey<NavigatorState>();
+  bool settingsOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    settingsChannel.setMethodCallHandler((call) async {
+      if (call.method == 'openSettings') {
+        unawaited(openSettings());
+        return null;
+      }
+      throw MissingPluginException();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.settingsController?.completedSetup == false) {
+        openSettings(firstRun: true);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    settingsChannel.setMethodCallHandler(null);
+    super.dispose();
+  }
+
+  Future<void> openSettings({bool firstRun = false}) async {
+    final controller = widget.settingsController;
+    if (settingsOpen ||
+        controller == null ||
+        navigator.currentContext == null) {
+      return;
+    }
+    settingsOpen = true;
+    try {
+      await showUserSettings(
+        navigator.currentContext!,
+        controller,
+        firstRun: firstRun,
+      );
+    } finally {
+      settingsOpen = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => UserSettingsScope(
+    controller: widget.settingsController,
+    child: Shortcuts(
+      shortcuts: const {
+        SingleActivator(LogicalKeyboardKey.comma, meta: true):
+            OpenSettingsIntent(),
+        SingleActivator(LogicalKeyboardKey.comma, control: true):
+            OpenSettingsIntent(),
+      },
+      child: Actions(
+        actions: {
+          OpenSettingsIntent: CallbackAction<OpenSettingsIntent>(
+            onInvoke: (_) {
+              openSettings();
+              return null;
+            },
+          ),
+        },
+        child: MaterialApp(
+          navigatorKey: navigator,
+          title: '拾片',
+          debugShowCheckedModeBanner: false,
+          theme: Palette.theme,
+          home: CullingHome(
+            controller: widget.cullingController,
+            legacyController: widget.controller,
+          ),
+        ),
+      ),
     ),
   );
 }

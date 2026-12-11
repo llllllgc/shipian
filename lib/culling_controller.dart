@@ -11,7 +11,12 @@ import 'core/task_snapshot.dart';
 import 'platform/folder_access.dart';
 
 class CullingController extends ChangeNotifier {
-  CullingController({this.preferences, this.folderAccess});
+  CullingController({
+    this.preferences,
+    this.folderAccess,
+    this.autoAdvance = true,
+  });
+  bool autoAdvance;
   final File? preferences;
   final FolderAccess? folderAccess;
   CullingSession? session;
@@ -187,7 +192,7 @@ class CullingController extends ChangeNotifier {
     if (filter == '未决定' && state.processed == state.plan.items.length) {
       filter = '全部';
     }
-    if (filter == '全部' || filter == '未决定') {
+    if (autoAdvance && (filter == '全部' || filter == '未决定')) {
       for (var offset = 1; offset < state.plan.items.length; offset++) {
         final index = (state.index + offset) % state.plan.items.length;
         if (!state.decisions.containsKey(state.plan.items[index].jpg.path)) {
@@ -196,7 +201,7 @@ class CullingController extends ChangeNotifier {
         }
       }
     }
-    if (filter == '保留' || filter == '不要') {
+    if (filter != '全部') {
       final indices = visible;
       if (indices.isNotEmpty && !indices.contains(state.index)) {
         state.index =

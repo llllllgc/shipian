@@ -11,6 +11,8 @@ import 'package:raw_jpg_picker/culling_controller.dart';
 import 'package:raw_jpg_picker/ui/culling_home.dart';
 import 'package:raw_jpg_picker/ui/palette.dart';
 import 'package:raw_jpg_picker/ui/photo_stage.dart';
+import 'package:raw_jpg_picker/user_settings.dart';
+import 'package:raw_jpg_picker/ui/user_settings.dart';
 
 void main() {
   late Directory directory;
@@ -487,6 +489,8 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       final controller = CullingController();
+      final settings = UserSettingsController();
+      final opened = <String>[];
       await tester.runAsync(() async {
         await pair('A', realJpg: true);
         await controller.openSource(root);
@@ -532,9 +536,17 @@ void main() {
       }
 
       await tester.pumpWidget(
-        MaterialApp(
-          theme: Palette.theme,
-          home: CullingHome(controller: controller),
+        UserSettingsScope(
+          controller: settings,
+          child: MaterialApp(
+            theme: Palette.theme,
+            home: CullingHome(
+              controller: controller,
+              onOpenFolder: (path) async {
+                opened.add(path);
+              },
+            ),
+          ),
         ),
       );
       await tester.pumpAndSettle();
@@ -552,6 +564,7 @@ void main() {
       await click(find.widgetWithText(FilledButton, '开始整理'), operation: true);
       expect(controller.error, isNull);
       expect(controller.session!.finished, isTrue);
+      expect(opened, isEmpty);
       await click(find.widgetWithText(TextButton, '撤回本次整理'), operation: true);
       expect(find.text('将 2 个文件移回以下原位置。'), findsOneWidget);
       await click(find.widgetWithText(FilledButton, '确认撤回'), operation: true);
@@ -565,10 +578,22 @@ void main() {
         await tester.runAsync(() => File(p.join(root, 'A.jpg')).exists()),
         isTrue,
       );
+      await settings.save(const UserPreferences(openSelectedFolder: true));
+      await tester.pump();
+      await click(find.widgetWithText(FilledButton, '整理文件'));
+      await click(find.widgetWithText(FilledButton, '开始整理'), operation: true);
+      for (var i = 0; opened.isEmpty && i < 150; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+      expect(opened, [p.join(root, pickedRawFolder)]);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       await tester.runAsync(controller.prepareToClose);
       controller.dispose();
+      settings.dispose();
     },
   );
 

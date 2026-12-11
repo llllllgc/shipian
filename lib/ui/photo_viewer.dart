@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'palette.dart';
 import 'photo_inspection.dart';
+import 'photo_prefetch.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -261,7 +262,7 @@ class _PhotoViewerState extends State<PhotoViewer> {
   @override
   Widget build(BuildContext context) {
     final entry = entries.isEmpty ? null : entries[index];
-    return Shortcuts(
+    final view = Shortcuts(
       shortcuts: const {
         SingleActivator(LogicalKeyboardKey.arrowLeft): _MovePhoto(-1),
         SingleActivator(LogicalKeyboardKey.arrowRight): _MovePhoto(1),
@@ -524,6 +525,14 @@ class _PhotoViewerState extends State<PhotoViewer> {
           ),
         ),
       ),
+    );
+    return AdjacentPhotoPreloader(
+      service: widget.service,
+      entries: [
+        if (!picking && index > 0 && index < entries.length) entries[index - 1],
+        if (!picking && index + 1 < entries.length) entries[index + 1],
+      ],
+      child: view,
     );
   }
 }

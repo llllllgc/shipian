@@ -4,6 +4,8 @@ import '../core/photo_preview.dart';
 import 'palette.dart';
 import 'photo_inspection.dart';
 import 'photo_viewer.dart';
+import 'photo_prefetch.dart';
+import 'user_settings.dart';
 
 /// The viewing surface is shared by both workflows. Changing files always fits
 /// the new photo to the canvas, including when inspecting a different RAW.
@@ -31,6 +33,19 @@ class PhotoStage extends StatefulWidget {
 
 class _PhotoStageState extends State<PhotoStage> {
   final transform = TransformationController();
+  final referenceTransform = TransformationController();
+  bool syncComparison = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final sync = UserSettingsScope.valuesOf(context).syncComparison;
+    if (sync != syncComparison) {
+      referenceTransform.value = Matrix4.copy(transform.value);
+      syncComparison = sync;
+    }
+  }
+
   @override
   void didUpdateWidget(PhotoStage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -38,19 +53,27 @@ class _PhotoStageState extends State<PhotoStage> {
         (widget.reference == null &&
             widget.entry.path != oldWidget.entry.path)) {
       transform.value = Matrix4.identity();
+      referenceTransform.value = Matrix4.identity();
     }
   }
 
-  Widget surface(PreviewEntry entry, Size viewport) => ClipRect(
+  Widget surface(
+    PreviewEntry entry,
+    Size viewport,
+    TransformationController controller,
+  ) => ClipRect(
     child: GestureDetector(
-      onDoubleTap: () =>
-          zoom(transform.value.getMaxScaleOnAxis() > 1 ? 1 : 2, viewport),
+      onDoubleTap: () => zoom(
+        controller.value.getMaxScaleOnAxis() > 1 ? 1 : 2,
+        viewport,
+        controller: controller,
+      ),
       child: PhotoInspection(
         entry: entry,
         service: widget.service,
-        transform: transform,
+        transform: controller,
         child: InteractiveViewer(
-          transformationController: transform,
+          transformationController: controller,
           minScale: 1,
           maxScale: 8,
           trackpadScrollCausesScale: true,
@@ -60,38 +83,48 @@ class _PhotoStageState extends State<PhotoStage> {
     ),
   );
 
-  Widget comparisonPane(String role, PreviewEntry entry, Size viewport) =>
-      Expanded(
-        child: Column(
-          children: [
-            Container(
-              height: 28,
-              width: double.infinity,
-              color: Palette.canvas,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              child: Text(
-                '$role · ${entry.name}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white70, fontSize: 11),
-              ),
-            ),
-            Expanded(child: surface(entry, viewport)),
-          ],
+  Widget comparisonPane(
+    String role,
+    PreviewEntry entry,
+    Size viewport,
+    TransformationController controller,
+  ) => Expanded(
+    child: Column(
+      children: [
+        Container(
+          height: 28,
+          width: double.infinity,
+          color: Palette.canvas,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Text(
+            '$role · ${entry.name}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white70, fontSize: 11),
+          ),
         ),
-      );
+        Expanded(child: surface(entry, viewport, controller)),
+      ],
+    ),
+  );
 
   @override
   void dispose() {
     transform.dispose();
+    referenceTransform.dispose();
     super.dispose();
   }
 
-  void zoom(double scale, Size viewport) {
+  void zoom(
+    double scale,
+    Size viewport, {
+    TransformationController? controller,
+  }) {
+    controller ??= transform;
     final target = scale.clamp(1.0, 8.0);
     final center = viewport.center(Offset.zero);
-    final point = transform.toScene(center);
-    transform.value = target == 1
+    final point = controller.toScene(center);
+    controller.value = target == 1
         ? Matrix4.identity()
         : (Matrix4.identity()
             ..translateByDouble(center.dx, center.dy, 0, 1)
@@ -113,12 +146,17 @@ class _PhotoStageState extends State<PhotoStage> {
             child: comparing
                 ? Row(
                     children: [
-                      comparisonPane('参考', widget.reference!, viewport),
+                      comparisonPane(
+                        '参考',
+                        widget.reference!,
+                        viewport,
+                        syncComparison ? transform : referenceTransform,
+                      ),
                       const VerticalDivider(width: 1),
-                      comparisonPane('当前', widget.entry, viewport),
+                      comparisonPane('当前', widget.entry, viewport, transform),
                     ],
                   )
-                : surface(widget.entry, viewport),
+                : surface(widget.entry, viewport, transform),
           ),
           Container(
             height: 44,
@@ -250,103 +288,115 @@ class _FilmstripState extends State<Filmstrip> {
   }
 
   @override
-  Widget build(BuildContext context) => Container(
-    height: 84,
-    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-    decoration: const BoxDecoration(
-      color: Palette.background,
-      border: Border(top: BorderSide(color: Palette.line)),
-    ),
-    child: Row(
-      children: [
-        IconButton(
-          tooltip: '上一张',
-          onPressed: widget.position > 0 && widget.onSelect != null
-              ? () => widget.onSelect!(widget.position - 1)
-              : null,
-          icon: const Icon(Icons.chevron_left),
-        ),
-        Expanded(
-          child: ListView.builder(
-            controller: scroll,
-            scrollDirection: Axis.horizontal,
-            itemExtent: extent,
-            itemCount: widget.count,
-            itemBuilder: (context, index) {
-              final entry = widget.entryAt(index),
-                  selected = index == widget.position,
-                  mark = widget.markAt?.call(index);
-              return Tooltip(
-                message: entry.title,
-                child: Semantics(
-                  button: true,
-                  selected: selected,
-                  label: entry.title,
-                  child: InkWell(
-                    onTap: widget.onSelect == null
-                        ? null
-                        : () => widget.onSelect!(index),
-                    child: Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 2),
-                      padding: const EdgeInsets.all(2),
-                      decoration: BoxDecoration(
-                        border: Border.all(
-                          color: selected ? Palette.ink : Colors.transparent,
-                          width: 2,
+  Widget build(BuildContext context) {
+    final strip = Container(
+      height: 84,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+      decoration: const BoxDecoration(
+        color: Palette.background,
+        border: Border(top: BorderSide(color: Palette.line)),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: '上一张',
+            onPressed: widget.position > 0 && widget.onSelect != null
+                ? () => widget.onSelect!(widget.position - 1)
+                : null,
+            icon: const Icon(Icons.chevron_left),
+          ),
+          Expanded(
+            child: ListView.builder(
+              controller: scroll,
+              scrollDirection: Axis.horizontal,
+              itemExtent: extent,
+              itemCount: widget.count,
+              itemBuilder: (context, index) {
+                final entry = widget.entryAt(index),
+                    selected = index == widget.position,
+                    mark = widget.markAt?.call(index);
+                return Tooltip(
+                  message: entry.title,
+                  child: Semantics(
+                    button: true,
+                    selected: selected,
+                    label: entry.title,
+                    child: InkWell(
+                      onTap: widget.onSelect == null
+                          ? null
+                          : () => widget.onSelect!(index),
+                      child: Container(
+                        margin: const EdgeInsets.symmetric(horizontal: 2),
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          border: Border.all(
+                            color: selected ? Palette.ink : Colors.transparent,
+                            width: 2,
+                          ),
+                          borderRadius: BorderRadius.circular(6),
                         ),
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            PhotoPreview(
-                              entry: entry,
-                              service: widget.service,
-                              thumbnail: true,
-                              fit: BoxFit.cover,
-                            ),
-                            if (mark != null)
-                              Positioned(
-                                right: 3,
-                                bottom: 3,
-                                child: DecoratedBox(
-                                  decoration: const BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    color: Colors.black87,
-                                  ),
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(2),
-                                    child: Icon(
-                                      mark,
-                                      size: 12,
-                                      color: Colors.white,
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(2),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              PhotoPreview(
+                                entry: entry,
+                                service: widget.service,
+                                thumbnail: true,
+                                fit: BoxFit.cover,
+                              ),
+                              if (mark != null)
+                                Positioned(
+                                  right: 3,
+                                  bottom: 3,
+                                  child: DecoratedBox(
+                                    decoration: const BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: Colors.black87,
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(2),
+                                      child: Icon(
+                                        mark,
+                                        size: 12,
+                                        color: Colors.white,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              );
-            },
+                );
+              },
+            ),
           ),
-        ),
-        IconButton(
-          tooltip: '下一张',
-          onPressed:
-              widget.position >= 0 &&
-                  widget.position + 1 < widget.count &&
-                  widget.onSelect != null
-              ? () => widget.onSelect!(widget.position + 1)
-              : null,
-          icon: const Icon(Icons.chevron_right),
-        ),
+          IconButton(
+            tooltip: '下一张',
+            onPressed:
+                widget.position >= 0 &&
+                    widget.position + 1 < widget.count &&
+                    widget.onSelect != null
+                ? () => widget.onSelect!(widget.position + 1)
+                : null,
+            icon: const Icon(Icons.chevron_right),
+          ),
+        ],
+      ),
+    );
+    return AdjacentPhotoPreloader(
+      service: widget.service,
+      entries: [
+        if (widget.position > 0 && widget.position < widget.count)
+          widget.entryAt(widget.position - 1),
+        if (widget.position >= 0 && widget.position + 1 < widget.count)
+          widget.entryAt(widget.position + 1),
       ],
-    ),
-  );
+      child: strip,
+    );
+  }
 }

@@ -12,6 +12,8 @@ import 'package:raw_jpg_picker/core/photo_preview.dart';
 import 'package:raw_jpg_picker/ui/palette.dart';
 import 'package:raw_jpg_picker/ui/photo_stage.dart';
 import 'package:raw_jpg_picker/ui/photo_viewer.dart';
+import 'package:raw_jpg_picker/user_settings.dart';
+import 'package:raw_jpg_picker/ui/user_settings.dart';
 
 class FixtureDecoder implements RawDecoder {
   FixtureDecoder(this.bytes, {this.before});
@@ -273,6 +275,64 @@ void main() {
       expect(tester.takeException(), isNull);
       await mouse.removePointer();
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'detail memory cache reuses pixels, invalidates changed sources and honors the off switch',
+    (tester) async {
+      final settings = UserSettingsController();
+      await settings.save(const UserPreferences(showHints: false));
+      final service = PhotoPreviewService();
+      await tester.pumpWidget(
+        UserSettingsScope(
+          controller: settings,
+          child: stage(service, picture.path),
+        ),
+      );
+      final mouse = await tester.createGesture(
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      await mouse.addPointer(location: Offset.zero);
+      await mouse.moveTo(tester.getCenter(find.byType(InteractiveViewer)));
+      await tester.pump();
+      expect(find.text('按住空格查看原图细节'), findsNothing);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+      await waitForText(tester, '原图 100%');
+      final first = tester.widget<RawImage>(detail).image;
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      expect(detail, findsNothing);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+      await waitForText(tester, '原图 100%');
+      expect(identical(tester.widget<RawImage>(detail).image, first), isTrue);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+      await tester.runAsync(
+        () => picture.setLastModified(
+          DateTime.now().add(const Duration(seconds: 2)),
+        ),
+      );
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+      await waitForText(tester, '原图 100%');
+      final updated = tester.widget<RawImage>(detail).image;
+      expect(identical(updated, first), isFalse);
+      await settings.save(
+        const UserPreferences(showHints: false, keepDetailCache: false),
+      );
+      await tester.pump();
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.space);
+      await waitForText(tester, '原图 100%');
+      expect(
+        identical(tester.widget<RawImage>(detail).image, updated),
+        isFalse,
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.space);
+      await mouse.removePointer();
+      await tester.pumpWidget(const SizedBox());
+      await service.close();
+      settings.dispose();
+      expect(tester.takeException(), isNull);
     },
   );
 
