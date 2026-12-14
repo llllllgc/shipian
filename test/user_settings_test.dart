@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:raw_jpg_picker/main.dart';
+import 'package:raw_jpg_picker/core/smart_culling.dart';
 import 'package:raw_jpg_picker/culling_controller.dart';
 import 'package:raw_jpg_picker/core/culling.dart';
 import 'package:raw_jpg_picker/core/models.dart';
@@ -48,6 +49,11 @@ void main() {
       expect(settings.value.autoAdvance, isTrue);
       await settings.save(
         const UserPreferences(
+          screening: ScreeningOptions(
+            enabled: {ScreeningIssue.shadows},
+            level: Sensitivity.standard,
+          ),
+          themeMode: ThemeMode.dark,
           autoAdvance: false,
           syncComparison: false,
           openSelectedFolder: true,
@@ -62,6 +68,7 @@ void main() {
       final recovered = UserSettingsController(file: settingsFile);
       await recovered.load();
       expect(recovered.completedSetup, isTrue);
+      expect(recovered.value.themeMode, ThemeMode.dark);
       expect(recovered.value.autoAdvance, isFalse);
       expect(recovered.value.syncComparison, isFalse);
       expect(recovered.value.openSelectedFolder, isTrue);
@@ -83,6 +90,7 @@ void main() {
       await settings.load();
       expect(settings.completedSetup, isTrue);
       expect(settings.value.autoAdvance, isFalse);
+      expect(settings.value.themeMode, ThemeMode.system);
       expect(settings.value.preloadAdjacent, isTrue);
       expect(settings.value.openSelectedFolder, isFalse);
       final blocked = await Directory(p.join(root.path, 'occupied')).create();
@@ -112,6 +120,84 @@ void main() {
       expect(reopened.value.showHints, isFalse);
       expect(reopened.value.preloadAdjacent, isFalse);
       expect(reopened.value.toJson(), settings.value.toJson());
+    },
+  );
+
+  testWidgets(
+    'screening switches save independently and cancel leaves existing preferences intact',
+    (tester) async {
+      tester.view.physicalSize = const Size(980, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final settings = UserSettingsController()..completedSetup = true;
+      final culling = CullingController();
+      await tester.pumpWidget(
+        RawPickerApp(cullingController: culling, settingsController: settings),
+      );
+      await tester.pumpAndSettle();
+      for (final action in ['保存', '取消']) {
+        for (final text in ['设置', '智能初筛', '严格']) {
+          await tester.tap(find.text(text));
+          await tester.pumpAndSettle();
+        }
+        for (final issue in [ScreeningIssue.blur, ScreeningIssue.eyes]) {
+          await tester.tap(find.byKey(ValueKey(issue.key)));
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.text(action));
+        await tester.pumpAndSettle();
+        expect(settings.value.screening.level, Sensitivity.strict);
+        expect(culling.smart.options.enabled, {
+          ScreeningIssue.groupEyes,
+          ScreeningIssue.highlights,
+          ScreeningIssue.shadows,
+        });
+        expect(tester.takeException(), isNull);
+      }
+      await tester.pumpWidget(const SizedBox());
+      culling.dispose();
+      settings.dispose();
+    },
+    skip: !Platform.isMacOS,
+  );
+  testWidgets(
+    'appearance follows system, respects saved override and discards cancelled changes',
+    (tester) async {
+      tester.view.physicalSize = const Size(980, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      final settings = UserSettingsController()..completedSetup = true;
+      final culling = CullingController();
+      await tester.pumpWidget(
+        RawPickerApp(cullingController: culling, settingsController: settings),
+      );
+      await tester.pumpAndSettle();
+      Brightness brightness() =>
+          Theme.of(tester.element(find.byType(Scaffold).first)).brightness;
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+      await tester.pumpAndSettle();
+      expect(brightness(), Brightness.dark);
+      tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+      await tester.pumpAndSettle();
+      expect(brightness(), Brightness.light);
+      for (final (label, action, expected) in [
+        ('深色', '保存', Brightness.dark),
+        ('浅色', '取消', Brightness.dark),
+        ('跟随系统', '保存', Brightness.light),
+      ]) {
+        for (final text in ['设置', label, action]) {
+          await tester.tap(find.text(text));
+          await tester.pumpAndSettle();
+        }
+        expect(brightness(), expected);
+      }
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(culling.prepareToClose);
+      culling.dispose();
+      settings.dispose();
     },
   );
 

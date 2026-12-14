@@ -74,7 +74,10 @@ class _ConversionDialogState extends State<_ConversionDialog> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(fontSize: 12, color: Palette.muted)),
+        Text(
+          label,
+          style: TextStyle(fontSize: 12, color: context.palette.muted),
+        ),
         const SizedBox(height: 6),
         OutlinedButton(
           onPressed: picking ? null : onTap,
@@ -131,9 +134,12 @@ class _ConversionDialogState extends State<_ConversionDialog> {
               folder('保存位置', output, () => choose(false)),
               Row(
                 children: [
-                  const Text(
+                  Text(
                     '格式',
-                    style: TextStyle(fontSize: 12, color: Palette.muted),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: context.palette.muted,
+                    ),
                   ),
                   const Spacer(),
                   SegmentedButton<ImageFormat>(
@@ -153,9 +159,12 @@ class _ConversionDialogState extends State<_ConversionDialog> {
                 const SizedBox(height: 12),
                 Row(
                   children: [
-                    const Text(
+                    Text(
                       '画质',
-                      style: TextStyle(fontSize: 12, color: Palette.muted),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: context.palette.muted,
+                      ),
                     ),
                     const Spacer(),
                     DropdownButton<int>(
@@ -177,7 +186,7 @@ class _ConversionDialogState extends State<_ConversionDialog> {
               if (error != null)
                 Text(
                   error!,
-                  style: const TextStyle(fontSize: 12, color: Palette.red),
+                  style: TextStyle(fontSize: 12, color: context.palette.red),
                 ),
             ],
           ),

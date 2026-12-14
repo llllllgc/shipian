@@ -278,6 +278,7 @@ class TaskRecovery {
     );
     final recovered = TaskSnapshot(
       id: task.id,
+      lastWasCleanup: task.lastWasCleanup,
       updatedAt: task.updatedAt,
       jpgRoot: task.jpgRoot,
       rawRoot: task.rawRoot,

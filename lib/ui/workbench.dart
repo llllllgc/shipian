@@ -235,13 +235,13 @@ class _WorkbenchState extends State<Workbench> {
                 const SizedBox(height: 10),
                 Text(
                   '跳过：未找到 ${plan.count(MatchStatus.missing)} · 待确认 ${plan.count(MatchStatus.conflict)}',
-                  style: const TextStyle(fontSize: 12, color: Palette.muted),
+                  style: TextStyle(fontSize: 12, color: context.palette.muted),
                 ),
               ],
               const SizedBox(height: 16),
-              const Text(
+              Text(
                 '保存位置',
-                style: TextStyle(fontSize: 12, color: Palette.muted),
+                style: TextStyle(fontSize: 12, color: context.palette.muted),
               ),
               const SizedBox(height: 4),
               SelectableText(model.result?.directory ?? model.outputRoot!),
@@ -286,12 +286,12 @@ class _WorkbenchState extends State<Workbench> {
                 const SizedBox(height: 8),
                 Text(
                   '源文件共 ${formatBytes(preview.totalBytes)}',
-                  style: const TextStyle(fontSize: 13, color: Palette.muted),
+                  style: TextStyle(fontSize: 13, color: context.palette.muted),
                 ),
                 const SizedBox(height: 12),
-                const Text(
+                Text(
                   '归档位置',
-                  style: TextStyle(fontSize: 12, color: Palette.muted),
+                  style: TextStyle(fontSize: 12, color: context.palette.muted),
                 ),
                 SelectableText(
                   model.result!.directory,
@@ -302,7 +302,7 @@ class _WorkbenchState extends State<Workbench> {
                   height: 180,
                   child: Container(
                     decoration: BoxDecoration(
-                      border: Border.all(color: Palette.line),
+                      border: Border.all(color: context.palette.line),
                       borderRadius: BorderRadius.circular(6),
                     ),
                     child: ListView.builder(
@@ -324,7 +324,10 @@ class _WorkbenchState extends State<Workbench> {
                 if (preview.blockedGroups > 0)
                   Text(
                     '跳过 ${preview.blockedGroups} 组未完整归档的照片',
-                    style: const TextStyle(color: Palette.amber, fontSize: 12),
+                    style: TextStyle(
+                      color: context.palette.amber,
+                      fontSize: 12,
+                    ),
                   ),
                 const SizedBox(height: 12),
                 SegmentedButton<CleanupMode>(
@@ -357,8 +360,8 @@ class _WorkbenchState extends State<Workbench> {
                       fontSize: 12,
                       height: 1.7,
                       color: mode == CleanupMode.permanent
-                          ? Palette.red
-                          : Palette.ink,
+                          ? context.palette.red
+                          : context.palette.ink,
                     ),
                   ),
                 ),
@@ -372,7 +375,7 @@ class _WorkbenchState extends State<Workbench> {
             ),
             FilledButton(
               style: mode == CleanupMode.permanent
-                  ? FilledButton.styleFrom(backgroundColor: Palette.red)
+                  ? FilledButton.styleFrom(backgroundColor: context.palette.red)
                   : null,
               onPressed: acknowledged
                   ? () => Navigator.pop(context, mode)
@@ -484,7 +487,7 @@ class _WorkbenchState extends State<Workbench> {
         if (plan != null) ...[
           Text(
             '${plan.items.length} JPG / ${plan.rawCount} RAW',
-            style: const TextStyle(fontSize: 12, color: Palette.muted),
+            style: TextStyle(fontSize: 12, color: context.palette.muted),
           ),
           const SizedBox(width: 12),
           IconButton(
@@ -703,18 +706,18 @@ class _WorkbenchState extends State<Workbench> {
 
   Widget _errorBanner() => Container(
     width: double.infinity,
-    color: Palette.surface,
+    color: context.palette.surface,
     padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
     child: SelectableText(
       model.error!,
-      style: const TextStyle(color: Palette.red, fontSize: 13),
+      style: TextStyle(color: context.palette.red, fontSize: 13),
     ),
   );
 
   Widget _resultBanner() {
     final result = model.result!;
-    final cleanup = model.cleanup;
-    final restoration = model.restoration;
+    final restoration = model.lastWasCleanup ? null : model.restoration;
+    final cleanup = restoration == null ? model.cleanup : null;
     final good = restoration != null
         ? restoration.failures.isEmpty &&
               restoration.skipped.isEmpty &&
@@ -726,8 +729,8 @@ class _WorkbenchState extends State<Workbench> {
               cleanup.error == null &&
               !cleanup.cancelled;
     final trash = Platform.isMacOS ? '废纸篓' : '回收站';
-    final title = model.restoration != null
-        ? '已恢复 ${model.restoration!.restored.length} 个文件'
+    final title = restoration != null
+        ? '已恢复 ${restoration.restored.length} 个文件'
         : cleanup == null
         ? '${result.cancelled ? '已取消' : '已归档'} · ${result.copied.length} RAW / ${result.copiedJpg.length} JPG'
         : [
@@ -739,14 +742,14 @@ class _WorkbenchState extends State<Workbench> {
           ].join(' · ');
     return Container(
       width: double.infinity,
-      color: Palette.background,
+      color: context.palette.background,
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
       child: Row(
         children: [
           Icon(
             good ? Icons.check_circle_outline : Icons.info_outline,
             size: 20,
-            color: good ? Palette.control : Palette.amber,
+            color: good ? context.palette.control : context.palette.amber,
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -763,45 +766,60 @@ class _WorkbenchState extends State<Workbench> {
                 if (restoration != null && restoration.skipped.isNotEmpty)
                   Text(
                     '跳过 ${restoration.skipped.length} 项',
-                    style: const TextStyle(fontSize: 12, color: Palette.amber),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: context.palette.amber,
+                    ),
                   ),
                 if (restoration != null && restoration.failures.isNotEmpty)
                   Text(
                     '恢复失败 ${restoration.failures.length} 项',
-                    style: const TextStyle(fontSize: 12, color: Palette.red),
+                    style: TextStyle(fontSize: 12, color: context.palette.red),
                   ),
                 if (restoration?.cancelled == true)
-                  const Text(
+                  Text(
                     '恢复已取消',
-                    style: TextStyle(fontSize: 12, color: Palette.amber),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: context.palette.amber,
+                    ),
                   ),
                 if (restoration?.error != null)
                   Text(
                     restoration!.error!,
-                    style: const TextStyle(fontSize: 12, color: Palette.red),
+                    style: TextStyle(fontSize: 12, color: context.palette.red),
                   ),
                 if (result.failures.isNotEmpty)
                   Text(
                     '归档失败 ${result.failures.length} 项',
-                    style: const TextStyle(fontSize: 12, color: Palette.amber),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: context.palette.amber,
+                    ),
                   ),
                 if (cleanup != null && cleanup.failures.isNotEmpty)
                   Tooltip(
                     message: cleanup.failures.values.join('\n'),
                     child: Text(
                       '清理失败 ${cleanup.failures.length} 项',
-                      style: const TextStyle(fontSize: 12, color: Palette.red),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: context.palette.red,
+                      ),
                     ),
                   ),
                 if (cleanup?.cancelled == true)
-                  const Text(
+                  Text(
                     '清理已取消',
-                    style: TextStyle(fontSize: 12, color: Palette.amber),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: context.palette.amber,
+                    ),
                   ),
                 if (result.reportError != null || cleanup?.error != null)
                   Text(
                     cleanup?.error ?? result.reportError!,
-                    style: const TextStyle(fontSize: 12, color: Palette.red),
+                    style: TextStyle(fontSize: 12, color: context.palette.red),
                   ),
               ],
             ),
@@ -823,7 +841,7 @@ class _WorkbenchState extends State<Workbench> {
     final conversion = model.conversion!;
     final failures = conversion.failures;
     return Container(
-      color: Palette.background,
+      color: context.palette.background,
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
       child: Row(
         children: [
@@ -914,9 +932,9 @@ class _WorkbenchState extends State<Workbench> {
     }
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-      decoration: const BoxDecoration(
-        color: Colors.white,
-        border: Border(top: BorderSide(color: Palette.line)),
+      decoration: BoxDecoration(
+        color: context.palette.panel,
+        border: Border(top: BorderSide(color: context.palette.line)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -948,9 +966,9 @@ class _WorkbenchState extends State<Workbench> {
                         progress.file,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11,
-                          color: Palette.muted,
+                          color: context.palette.muted,
                         ),
                       ),
                     ],

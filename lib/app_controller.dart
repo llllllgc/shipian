@@ -37,6 +37,7 @@ class PickerController extends ChangeNotifier {
   ExportResult? result;
   CleanupResult? cleanup;
   RestoreResult? restoration;
+  bool lastWasCleanup = false;
   ConversionResult? conversion;
   CopyProgress? progress;
   Future<void> Function()? closePreviews;
@@ -112,6 +113,7 @@ class PickerController extends ChangeNotifier {
     archive: result,
     cleanup: cleanup,
     restore: restoration,
+    lastWasCleanup: lastWasCleanup,
     bookmarks: Map.of(_bookmarks),
     selectedIndex: selectedIndex,
     filter: filter,
@@ -261,6 +263,7 @@ class PickerController extends ChangeNotifier {
     result = state.archive;
     cleanup = state.cleanup;
     restoration = state.restore;
+    lastWasCleanup = state.lastWasCleanup;
     conversion = null;
     _bookmarks
       ..clear()
@@ -314,6 +317,7 @@ class PickerController extends ChangeNotifier {
     result = null;
     cleanup = null;
     restoration = null;
+    lastWasCleanup = false;
     conversion = null;
     error = null;
     phase = TaskPhase.idle;
@@ -499,6 +503,7 @@ class PickerController extends ChangeNotifier {
           cancelled: false,
         );
       }
+      lastWasCleanup = true;
       cleanup = CleanupResult(
         deleted: deleted.toList(),
         trashed: trashed.toList(),
@@ -597,6 +602,7 @@ class PickerController extends ChangeNotifier {
           _emit();
         },
       );
+      lastWasCleanup = false;
       restoration = RestoreResult(
         restored: {...?restoration?.restored, ...latest.restored},
         skipped: latest.skipped,
@@ -622,6 +628,7 @@ class PickerController extends ChangeNotifier {
     result = null;
     cleanup = null;
     restoration = null;
+    lastWasCleanup = false;
     conversion = null;
     progress = null;
     error = null;

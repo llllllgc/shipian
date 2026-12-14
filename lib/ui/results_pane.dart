@@ -25,8 +25,8 @@ class ResultsPane extends StatelessWidget {
     children: [
       Container(
         padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: Palette.line)),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: context.palette.line)),
         ),
         child: const Row(
           children: [
@@ -42,19 +42,20 @@ class ResultsPane extends StatelessWidget {
         child: ListView.builder(
           itemCount: indices.length,
           itemExtent: 66,
-          itemBuilder: (context, i) => _row(plan.items[indices[i]], indices[i]),
+          itemBuilder: (context, i) =>
+              _row(context, plan.items[indices[i]], indices[i]),
         ),
       ),
     ],
   );
 
-  Widget _row(MatchItem item, int index) {
+  Widget _row(BuildContext context, MatchItem item, int index) {
     final selected = selectedIndex == index;
     final rawText =
         item.raw?.name ??
         (item.candidates.isEmpty ? '—' : '${item.candidates.length} 个候选');
     return Material(
-      color: selected ? Palette.selection : Colors.transparent,
+      color: selected ? context.palette.selection : Colors.transparent,
       child: Listener(
         onPointerDown: (event) {
           if (event.buttons == kPrimaryButton) onSelect(index);
@@ -64,9 +65,9 @@ class ResultsPane extends StatelessWidget {
           onDoubleTap: () => onOpen(index),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 24),
-            decoration: const BoxDecoration(
+            decoration: BoxDecoration(
               border: Border(
-                bottom: BorderSide(color: Palette.line, width: .6),
+                bottom: BorderSide(color: context.palette.line, width: .6),
               ),
             ),
             child: Row(
@@ -80,12 +81,12 @@ class ResultsPane extends StatelessWidget {
                       File(archivedJpgs[item.jpg.path] ?? item.jpg.path),
                       fit: BoxFit.cover,
                       cacheWidth: 100,
-                      errorBuilder: (_, _, _) => const ColoredBox(
-                        color: Color(0xFFE0E4E6),
+                      errorBuilder: (_, _, _) => ColoredBox(
+                        color: context.palette.background,
                         child: Icon(
                           Icons.image_outlined,
                           size: 17,
-                          color: Palette.muted,
+                          color: context.palette.muted,
                         ),
                       ),
                     ),
@@ -110,9 +111,9 @@ class ResultsPane extends StatelessWidget {
                       const SizedBox(height: 5),
                       Text(
                         formatBytes(item.jpg.size),
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 10,
-                          color: Palette.muted,
+                          color: context.palette.muted,
                         ),
                       ),
                     ],
@@ -134,16 +135,16 @@ class ResultsPane extends StatelessWidget {
                           style: TextStyle(
                             fontSize: 12,
                             color: item.raw == null
-                                ? Palette.muted
-                                : Palette.ink,
+                                ? context.palette.muted
+                                : context.palette.ink,
                           ),
                         ),
                         const SizedBox(height: 5),
                         Text(
                           item.raw == null ? '—' : formatBytes(item.raw!.size),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 10,
-                            color: Palette.muted,
+                            color: context.palette.muted,
                           ),
                         ),
                       ],
@@ -166,9 +167,9 @@ class StatusLabel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final color = switch (item.status) {
-      MatchStatus.matched => Palette.control,
-      MatchStatus.missing => Palette.muted,
-      MatchStatus.conflict => Palette.amber,
+      MatchStatus.matched => context.palette.control,
+      MatchStatus.missing => context.palette.muted,
+      MatchStatus.conflict => context.palette.amber,
     };
     final text = switch (item.status) {
       MatchStatus.matched => item.manuallyChosen ? '已指定' : '已匹配',

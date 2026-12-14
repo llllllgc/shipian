@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../core/photo_preview.dart';
 import 'palette.dart';
 import 'photo_inspection.dart';
+import 'photo_analysis.dart';
 import 'photo_viewer.dart';
 import 'photo_prefetch.dart';
 import 'user_settings.dart';
@@ -18,6 +19,7 @@ class PhotoStage extends StatefulWidget {
     required this.onFormat,
     required this.onExpand,
     this.reference,
+    this.analysis,
     this.onCompare,
   });
   final PreviewEntry entry;
@@ -26,6 +28,7 @@ class PhotoStage extends StatefulWidget {
   final ValueChanged<bool>? onFormat;
   final VoidCallback? onExpand;
   final PreviewEntry? reference;
+  final PhotoAnalysis? analysis;
   final VoidCallback? onCompare;
   @override
   State<PhotoStage> createState() => _PhotoStageState();
@@ -77,7 +80,17 @@ class _PhotoStageState extends State<PhotoStage> {
           minScale: 1,
           maxScale: 8,
           trackpadScrollCausesScale: true,
-          child: PhotoPreview(entry: entry, service: widget.service),
+          child: widget.analysis == null
+              ? PhotoPreview(entry: entry, service: widget.service)
+              : ExposureOverlay(
+                  source: entry.path,
+                  analysis: widget.analysis!,
+                  child: PhotoPreview(
+                    entry: entry,
+                    service: widget.service,
+                    analysis: widget.analysis,
+                  ),
+                ),
         ),
       ),
     ),
@@ -161,7 +174,7 @@ class _PhotoStageState extends State<PhotoStage> {
           Container(
             height: 44,
             padding: const EdgeInsets.symmetric(horizontal: 12),
-            color: Palette.surface,
+            color: context.palette.surface,
             child: Row(
               children: [
                 Expanded(
@@ -237,14 +250,18 @@ class Filmstrip extends StatefulWidget {
     required this.count,
     required this.position,
     required this.entryAt,
+    this.prefetchAt,
     required this.onSelect,
     required this.service,
     this.markAt,
+    this.reviewAt,
   });
   final int count, position;
   final PreviewEntry Function(int) entryAt;
+  final PreviewEntry Function(int)? prefetchAt;
   final ValueChanged<int>? onSelect;
   final IconData? Function(int)? markAt;
+  final bool Function(int)? reviewAt;
   final PhotoPreviewService service;
   @override
   State<Filmstrip> createState() => _FilmstripState();
@@ -292,9 +309,9 @@ class _FilmstripState extends State<Filmstrip> {
     final strip = Container(
       height: 84,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-      decoration: const BoxDecoration(
-        color: Palette.background,
-        border: Border(top: BorderSide(color: Palette.line)),
+      decoration: BoxDecoration(
+        color: context.palette.background,
+        border: Border(top: BorderSide(color: context.palette.line)),
       ),
       child: Row(
         children: [
@@ -330,7 +347,9 @@ class _FilmstripState extends State<Filmstrip> {
                         padding: const EdgeInsets.all(2),
                         decoration: BoxDecoration(
                           border: Border.all(
-                            color: selected ? Palette.ink : Colors.transparent,
+                            color: selected
+                                ? context.palette.ink
+                                : Colors.transparent,
                             width: 2,
                           ),
                           borderRadius: BorderRadius.circular(6),
@@ -346,6 +365,28 @@ class _FilmstripState extends State<Filmstrip> {
                                 thumbnail: true,
                                 fit: BoxFit.cover,
                               ),
+                              if (widget.reviewAt?.call(index) == true)
+                                const Positioned(
+                                  left: 3,
+                                  top: 3,
+                                  child: Tooltip(
+                                    message: '待复核',
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: Colors.black87,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Padding(
+                                        padding: EdgeInsets.all(2),
+                                        child: Icon(
+                                          Icons.info_outline,
+                                          size: 12,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               if (mark != null)
                                 Positioned(
                                   right: 3,
@@ -392,9 +433,9 @@ class _FilmstripState extends State<Filmstrip> {
       service: widget.service,
       entries: [
         if (widget.position > 0 && widget.position < widget.count)
-          widget.entryAt(widget.position - 1),
+          (widget.prefetchAt ?? widget.entryAt)(widget.position - 1),
         if (widget.position >= 0 && widget.position + 1 < widget.count)
-          widget.entryAt(widget.position + 1),
+          (widget.prefetchAt ?? widget.entryAt)(widget.position + 1),
       ],
       child: strip,
     );

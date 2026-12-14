@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'palette.dart';
 import 'photo_inspection.dart';
+import 'photo_analysis.dart';
 import 'photo_prefetch.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -15,11 +16,13 @@ class PhotoPreview extends StatefulWidget {
     required this.entry,
     required this.service,
     this.thumbnail = false,
+    this.analysis,
     this.fit = BoxFit.contain,
   });
   final PreviewEntry entry;
   final PhotoPreviewService service;
   final bool thumbnail;
+  final PhotoAnalysis? analysis;
   final BoxFit fit;
   @override
   State<PhotoPreview> createState() => _PhotoPreviewState();
@@ -35,6 +38,7 @@ class _PhotoPreviewState extends State<PhotoPreview> {
       token,
       thumbnail: widget.thumbnail,
     );
+    widget.analysis?.attach(widget.entry, image);
   }
 
   @override
@@ -49,13 +53,18 @@ class _PhotoPreviewState extends State<PhotoPreview> {
     if (oldWidget.entry.path != widget.entry.path ||
         oldWidget.service != widget.service) {
       token.cancelled = true;
+      oldWidget.analysis?.detach(image);
       load();
+    } else if (oldWidget.analysis != widget.analysis) {
+      oldWidget.analysis?.detach(image);
+      widget.analysis?.attach(widget.entry, image);
     }
   }
 
   @override
   void dispose() {
     token.cancelled = true;
+    widget.analysis?.detach(image);
     super.dispose();
   }
 
@@ -123,7 +132,7 @@ Future<void> showPhotoViewer(
   ValueChanged<int>? onSelect,
   PickDecision? Function(int)? decisionAt,
   bool Function(int)? canDecideAt,
-  void Function(int, PickDecision?)? onDecide,
+  int? Function(int, PickDecision?)? onDecide,
   PreviewEntry? Function(int)? rawAt,
   bool preferRaw = false,
   ValueChanged<bool>? onRawModeChanged,
@@ -164,7 +173,7 @@ class PhotoViewer extends StatefulWidget {
   final ValueChanged<int>? onSelect;
   final PickDecision? Function(int)? decisionAt;
   final bool Function(int)? canDecideAt;
-  final void Function(int, PickDecision?)? onDecide;
+  final int? Function(int, PickDecision?)? onDecide;
   final PreviewEntry? Function(int)? rawAt;
   final bool preferRaw;
   final ValueChanged<bool>? onRawModeChanged;
@@ -196,7 +205,12 @@ class _PhotoViewerState extends State<PhotoViewer> {
 
   void decide(PickDecision? value) {
     if (!canDecide) return;
-    setState(() => widget.onDecide!(index, value));
+    final next = widget.onDecide!(index, value);
+    if (next != null && next != index) {
+      select(next);
+      return;
+    }
+    setState(() {});
     focus.requestFocus();
   }
 

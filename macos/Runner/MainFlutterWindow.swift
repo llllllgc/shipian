@@ -6,6 +6,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var lifecycle: FlutterMethodChannel?
   private var settings: FlutterMethodChannel?
   private var recycleChannel: FlutterMethodChannel?
+  private var smartChannel: FlutterMethodChannel?
   private var mayClose = false
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -45,6 +46,39 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     }
     lifecycle = FlutterMethodChannel(name: "shipian/lifecycle", binaryMessenger: flutterViewController.engine.binaryMessenger)
     settings = FlutterMethodChannel(name: "shipian/settings", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    settings?.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "setAppearance", let mode = call.arguments as? String else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      switch mode {
+      case "dark": self?.appearance = NSAppearance(named: .darkAqua)
+      case "light": self?.appearance = NSAppearance(named: .aqua)
+      default: self?.appearance = nil
+      }
+      result(nil)
+    }
+    let queue = DispatchQueue(label: "shipian.analysis", qos: .utility)
+    smartChannel = FlutterMethodChannel(name: "shipian/smart", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    smartChannel?.setMethodCallHandler { call, result in
+      guard call.method == "measure", let path = call.arguments as? String else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      queue.async {
+        autoreleasepool {
+          do {
+            var values = try SmartAnalysis.analyze(path)
+            if let data = values["grid"] as? Data {
+              values["grid"] = FlutterStandardTypedData(bytes: data)
+            }
+            DispatchQueue.main.async { result(values) }
+          } catch {
+            DispatchQueue.main.async { result(FlutterError(code: "preview", message: error.localizedDescription, details: nil)) }
+          }
+        }
+      }
+    }
     let recycle = FlutterMethodChannel(name: "shipian/recycle", binaryMessenger: flutterViewController.engine.binaryMessenger)
     recycle.setMethodCallHandler { call, result in
       guard call.method == "recycleFile" else { result(FlutterMethodNotImplemented); return }

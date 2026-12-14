@@ -37,7 +37,7 @@ Future<bool?> showCullingPreview(
           children: [
             SelectableText(
               session.root,
-              style: const TextStyle(fontSize: 12, color: Palette.muted),
+              style: TextStyle(fontSize: 12, color: context.palette.muted),
             ),
             const SizedBox(height: 12),
             if (!undo) ...[
@@ -51,12 +51,12 @@ Future<bool?> showCullingPreview(
               if (!resuming && deferred > 0)
                 Text(
                   '本次整理 ${ready.length} 张，另有 $deferred 张留待处理。',
-                  style: const TextStyle(fontSize: 12, color: Palette.muted),
+                  style: TextStyle(fontSize: 12, color: context.palette.muted),
                 ),
               if (session.unmatchedRaw.isNotEmpty)
                 Text(
                   '${session.unmatchedRaw.length} 个未配对 RAW 留在原处。',
-                  style: const TextStyle(fontSize: 12, color: Palette.muted),
+                  style: TextStyle(fontSize: 12, color: context.palette.muted),
                 ),
             ] else
               Text(
@@ -83,17 +83,17 @@ Future<bool?> showCullingPreview(
                         Text(from, style: const TextStyle(fontSize: 12)),
                         Text(
                           '→ $to · ${formatBytes(move.source.size)}',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
-                            color: Palette.muted,
+                            color: context.palette.muted,
                           ),
                         ),
                         if (issues[move.source.relativePath] != null)
                           SelectableText(
                             issues[move.source.relativePath]!,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 12,
-                              color: Palette.red,
+                              color: context.palette.red,
                             ),
                           ),
                       ],

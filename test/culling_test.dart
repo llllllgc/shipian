@@ -572,6 +572,77 @@ void main() {
   );
 
   test(
+    'incremental saves replay marks, resets and position after interruption',
+    () async {
+      final state = await ready();
+      state.decisions.clear();
+      final value = await store();
+      await value.save(state);
+      final base = await value.stateFile.readAsString();
+      await value.saveEdits(0, {0: PickDecision.reject, 1: PickDecision.keep});
+      await value.saveEdits(1, {0: null});
+      expect(await value.stateFile.readAsString(), base);
+      final edits = File(p.join(value.directory.path, '选片变更.jsonl'));
+      await edits.writeAsString('{"interrupted":', mode: FileMode.append);
+      final loaded = (await value.load())!;
+      expect(loaded.index, 1);
+      expect(loaded.decisions, {
+        state.plan.items[1].jpg.path: PickDecision.keep,
+      });
+      await value.save(loaded);
+      expect(await edits.exists(), isFalse);
+      expect((await value.load())!.decisions, loaded.decisions);
+      await value.stateFile.writeAsString('{damaged');
+      expect((await value.load())!.decisions, loaded.decisions);
+    },
+  );
+
+  test(
+    'scan after sorting appends new pairs once and retains undo history',
+    () async {
+      await pair('A');
+      final c = CullingController();
+      addTearDown(c.dispose);
+      await c.openSource(root);
+      c.decide(PickDecision.keep);
+      await c.organize();
+      expect(c.error, isNull);
+      final reused = await file('A.jpg', 'new image');
+      await c.rescan();
+      expect(c.error, contains('原路径被占用'));
+      expect(c.session!.organizedCount, 1);
+      await reused.rename(p.join(root, 'B.jpg'));
+      await file('B.NEF');
+      await file('C.NEF');
+      await c.rescan();
+      expect(c.error, isNull);
+      expect(c.filter, '待整理');
+      expect(c.visible, [1, 2]);
+      expect(c.current!.jpg.name, 'B.jpg');
+      expect(c.kept, 1);
+      c.decide(PickDecision.reject);
+      await c.rescan();
+      expect(c.session!.plan.items.length, 3);
+      expect(c.current!.jpg.name, 'C.NEF');
+      c.decide(PickDecision.keep);
+      await c.organize();
+      expect(c.error, isNull);
+      expect(c.session!.organizedCount, 3);
+      expect(await c.prepareToClose(), isTrue);
+      final reopened = CullingController();
+      addTearDown(reopened.dispose);
+      await reopened.openSource(root);
+      expect(reopened.kept, 2);
+      await reopened.revertOrganization();
+      expect(reopened.error, isNull);
+      for (final name in ['A.jpg', 'A.NEF', 'B.jpg', 'B.NEF', 'C.NEF']) {
+        expect(await File(p.join(root, name)).exists(), isTrue);
+      }
+      expect(await reopened.prepareToClose(), isTrue);
+    },
+  );
+
+  test(
     'rescan preserves unchanged decisions and makes new or changed JPGs undecided',
     () async {
       await pair('A');
@@ -1083,9 +1154,14 @@ void main() {
     },
   );
 
-  for (final size in [const Size(980, 760), const Size(1400, 900)]) {
+  for (final (size, dark) in [
+    (const Size(980, 760), false),
+    (const Size(980, 760), true),
+    (const Size(1400, 900), false),
+    (const Size(1400, 900), true),
+  ]) {
     testWidgets(
-      'comparison pins the reference, keeps zoom while browsing and exits at $size',
+      'comparison pins the reference, keeps zoom while browsing and exits at $size (dark $dark)',
       (tester) async {
         tester.view.physicalSize = size;
         tester.view.devicePixelRatio = 1;
@@ -1100,7 +1176,7 @@ void main() {
         });
         await tester.pumpWidget(
           MaterialApp(
-            theme: Palette.theme,
+            theme: dark ? Palette.darkTheme : Palette.theme,
             home: CullingHome(controller: controller),
           ),
         );
@@ -1147,63 +1223,64 @@ void main() {
         controller.dispose();
       },
     );
-    testWidgets('home enables sorting as soon as a photo is ready at $size', (
-      tester,
-    ) async {
-      tester.view.physicalSize = size;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      final controller = CullingController();
-      await tester.runAsync(() async {
-        await pair('A', realJpg: true);
-        await pair('B', realJpg: true);
-        await controller.openSource(root);
-      });
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: Palette.theme,
-          home: CullingHome(controller: controller),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
-            .onPressed,
-        isNull,
-      );
-      await tester.runAsync(
-        () => tester.tap(find.widgetWithText(FilledButton, '保留')),
-      );
-      await tester.pumpAndSettle();
-      expect(controller.session!.index, 1);
-      expect(
-        tester
-            .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
-            .onPressed,
-        isNotNull,
-      );
-      await tester.runAsync(
-        () => tester.tap(find.widgetWithText(OutlinedButton, '不要')),
-      );
-      await tester.pumpAndSettle();
-      expect(
-        tester
-            .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
-            .onPressed,
-        isNotNull,
-      );
-      await tester.runAsync(
-        () => tester.tap(find.widgetWithText(TextButton, '撤销')),
-      );
-      await tester.pumpAndSettle();
-      expect(controller.session!.processed, 1);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
-      await tester.runAsync(controller.prepareToClose);
-      controller.dispose();
-    });
+    testWidgets(
+      'home enables sorting as soon as a photo is ready at $size (dark $dark)',
+      (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final controller = CullingController();
+        await tester.runAsync(() async {
+          await pair('A', realJpg: true);
+          await pair('B', realJpg: true);
+          await controller.openSource(root);
+        });
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: dark ? Palette.darkTheme : Palette.theme,
+            home: CullingHome(controller: controller),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
+              .onPressed,
+          isNull,
+        );
+        await tester.runAsync(
+          () => tester.tap(find.widgetWithText(FilledButton, '保留')),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.session!.index, 1);
+        expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
+              .onPressed,
+          isNotNull,
+        );
+        await tester.runAsync(
+          () => tester.tap(find.widgetWithText(OutlinedButton, '不要')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '整理文件'))
+              .onPressed,
+          isNotNull,
+        );
+        await tester.runAsync(
+          () => tester.tap(find.widgetWithText(TextButton, '撤销')),
+        );
+        await tester.pumpAndSettle();
+        expect(controller.session!.processed, 1);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        await tester.runAsync(controller.prepareToClose);
+        controller.dispose();
+      },
+    );
   }
 
   testWidgets(
@@ -1226,12 +1303,28 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      final stage = find.byType(PhotoStage);
+      final strip = find.byType(Filmstrip);
+      expect(tester.widget<Filmstrip>(strip).prefetchAt!(1).name, 'B.jpg');
+      tester.widget<PhotoStage>(stage).onFormat!(true);
+      await tester.pump();
+      expect(tester.widget<Filmstrip>(strip).prefetchAt!(1).name, 'B.NEF');
+      tester.widget<PhotoStage>(stage).onFormat!(false);
+      await tester.pumpAndSettle();
       await tester.runAsync(() => tester.tap(find.byTooltip('大图预览')));
       await tester.pumpAndSettle();
       await tester.runAsync(() => tester.sendKeyEvent(LogicalKeyboardKey.keyP));
       await tester.pumpAndSettle();
-      expect(find.text('已保留'), findsOneWidget);
+      expect(controller.session!.index, 1);
+      expect(controller.kept, 1);
       expect(find.text('JPG · 切换 RAW'), findsOneWidget);
+      controller.autoAdvance = false;
+      await tester.runAsync(
+        () => tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft),
+      );
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.sendKeyEvent(LogicalKeyboardKey.keyP));
+      await tester.pumpAndSettle();
       expect(controller.session!.index, 0);
       await tester.runAsync(
         () => tester.sendKeyEvent(LogicalKeyboardKey.arrowRight),

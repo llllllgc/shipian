@@ -32,7 +32,7 @@ class PreviewPane extends StatelessWidget {
         : plan!.items[selected];
     if (item == null) return const SizedBox.shrink();
     return ColoredBox(
-      color: Palette.surface,
+      color: context.palette.surface,
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -48,12 +48,12 @@ class PreviewPane extends StatelessWidget {
           if (item.jpg.relativePath != item.jpg.name)
             Text(
               item.jpg.relativePath,
-              style: const TextStyle(fontSize: 12, color: Palette.muted),
+              style: TextStyle(fontSize: 12, color: context.palette.muted),
             ),
           const SizedBox(height: 4),
           Text(
             formatBytes(item.jpg.size),
-            style: const TextStyle(fontSize: 12, color: Palette.muted),
+            style: TextStyle(fontSize: 12, color: context.palette.muted),
           ),
           const SizedBox(height: 12),
           StatusLabel(item: item),
@@ -63,9 +63,9 @@ class PreviewPane extends StatelessWidget {
           _label(item.candidates.length > 1 ? '选择 RAW' : '对应 RAW'),
           const SizedBox(height: 10),
           if (item.candidates.isEmpty)
-            const Text(
+            Text(
               '未找到 RAW',
-              style: TextStyle(fontSize: 12, color: Palette.muted),
+              style: TextStyle(fontSize: 12, color: context.palette.muted),
             ),
           for (final raw in item.candidates)
             Padding(
@@ -84,17 +84,13 @@ class PreviewPane extends StatelessWidget {
 
   Widget _label(String value) => Text(
     value,
-    style: const TextStyle(
-      fontSize: 12,
-      color: Palette.ink,
-      fontWeight: FontWeight.w600,
-    ),
+    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
   );
 
   Widget _candidate(BuildContext context, PhotoFile raw, MatchItem item) {
     final selected = item.raw?.path == raw.path;
     return Material(
-      color: selected ? Palette.background : Palette.background,
+      color: selected ? context.palette.selection : context.palette.background,
       borderRadius: BorderRadius.circular(7),
       child: InkWell(
         onTap: busy || item.candidates.length == 1
@@ -105,7 +101,7 @@ class PreviewPane extends StatelessWidget {
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
             border: Border.all(
-              color: selected ? Palette.selection : Palette.line,
+              color: selected ? context.palette.muted : context.palette.line,
             ),
             borderRadius: BorderRadius.circular(7),
           ),
@@ -119,7 +115,9 @@ class PreviewPane extends StatelessWidget {
                         ? Icons.check_circle
                         : Icons.radio_button_unchecked,
                     size: 15,
-                    color: selected ? Palette.control : Palette.muted,
+                    color: selected
+                        ? context.palette.control
+                        : context.palette.muted,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -145,10 +143,10 @@ class PreviewPane extends StatelessWidget {
                         );
                       }
                     },
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.visibility_outlined,
                       size: 17,
-                      color: Palette.muted,
+                      color: context.palette.muted,
                     ),
                   ),
                 ],
@@ -156,7 +154,7 @@ class PreviewPane extends StatelessWidget {
               const SizedBox(height: 6),
               Text(
                 formatBytes(raw.size),
-                style: const TextStyle(fontSize: 10, color: Palette.muted),
+                style: TextStyle(fontSize: 10, color: context.palette.muted),
               ),
             ],
           ),

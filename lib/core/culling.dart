@@ -8,6 +8,7 @@ import 'matcher.dart';
 import 'models.dart';
 import 'task_snapshot.dart';
 import 'task_store.dart';
+import 'task_recovery.dart' show journalRows;
 
 enum PickDecision { keep, reject }
 
@@ -330,9 +331,17 @@ class CullingSession {
 
 Future<CullingSession> scanCullingFolder(
   String directory,
-  CancellationToken token,
-) async {
+  CancellationToken token, {
+  CullingSession? appendTo,
+}) async {
   final root = await canonicalDirectory(directory);
+  final known = {
+    if (appendTo != null) ...[
+      for (final item in appendTo.plan.items) item.jpg.path,
+      for (final raw in appendTo.raws) raw.path,
+      for (final move in appendTo.moved.values) p.join(root, move.destination),
+    ],
+  };
   final jpgs = <PhotoFile>[], raws = <PhotoFile>[];
   final pending = [Directory(root)];
   while (pending.isNotEmpty) {
@@ -346,6 +355,13 @@ Future<CullingSession> scanCullingFolder(
         continue;
       }
       if (entity is! File) continue;
+      if (appendTo?.moved.containsKey(entity.path) ?? false) {
+        throw FileSystemException(
+          '已整理照片的原路径被占用，请将新增照片放入其他子文件夹后再扫描',
+          entity.path,
+        );
+      }
+      if (known.contains(entity.path)) continue;
       final extension = p.extension(name).toLowerCase();
       final jpg = {'.jpg', '.jpeg'}.contains(extension);
       if (!jpg && !rawExtensions.contains(extension)) continue;
@@ -360,6 +376,7 @@ Future<CullingSession> scanCullingFolder(
     }
   }
   if (jpgs.isEmpty && raws.isEmpty) {
+    if (appendTo != null) return appendTo;
     throw const FormatException('源文件夹中没有 JPG / JPEG 或 RAW');
   }
   jpgs.sort((a, b) => a.relativePath.compareTo(b.relativePath));
@@ -382,7 +399,7 @@ Future<CullingSession> scanCullingFolder(
       MatchItem(jpg: jpg, candidates: local.isEmpty ? candidates : local),
     );
   }
-  return CullingSession(
+  final scanned = CullingSession(
     plan: MatchPlan(
       jpgRoot: root,
       rawRoot: root,
@@ -392,6 +409,29 @@ Future<CullingSession> scanCullingFolder(
     raws: raws,
     rawOnly: jpgs.isEmpty,
   )..includeIndependentRaws();
+  if (appendTo == null) return scanned;
+  // Keep original indices and RAW associations used by the move journal.
+  final previous = appendTo.plan.items;
+  final combinedRaws = [...appendTo.raws, ...raws];
+  return CullingSession(
+    plan: MatchPlan(
+      jpgRoot: root,
+      rawRoot: root,
+      items: [...previous, ...scanned.plan.items],
+      rawCount: combinedRaws.length,
+    ),
+    raws: combinedRaws,
+    rawOnly: appendTo.rawOnly && scanned.rawOnly,
+    index: previous.length,
+    decisions: Map.of(appendTo.decisions),
+    skippedRaw: Set.of(appendTo.skippedRaw),
+    started: true,
+    finished: true,
+    batchId: appendTo.batchId,
+    organizationScope:
+        appendTo.organizationScope ??
+        {for (final item in previous) item.jpg.path},
+  )..moved.addAll(appendTo.moved);
 }
 
 class CullingStore {
@@ -401,6 +441,8 @@ class CullingStore {
   final TaskLease lease;
   Future<void> _saves = Future.value();
   File get stateFile => File(p.join(directory.path, '选片状态.json'));
+  String? _checkpoint;
+  File get _edits => File(p.join(directory.path, '选片变更.jsonl'));
   File get journal => File(p.join(directory.path, '整理记录.jsonl'));
   static Future<CullingStore> open(String root) async {
     final path = p.join(root, _metadataFolder);
@@ -435,35 +477,101 @@ class CullingStore {
         !await File('${stateFile.path}.bak').exists()) {
       return null;
     }
+    Future<CullingSession> read(File file) async {
+      final json = jsonMap(jsonDecode(await file.readAsString()));
+      final session = CullingSession.fromJson(json, root);
+      _checkpoint = json['checkpoint'] as String?;
+      return session;
+    }
+
+    CullingSession session;
     try {
-      return CullingSession.fromJson(
-        jsonDecode(await stateFile.readAsString()),
-        root,
-      );
+      session = await read(stateFile);
     } catch (_) {
       final backup = File('${stateFile.path}.bak');
       if (!await backup.exists()) rethrow;
-      return CullingSession.fromJson(
-        jsonDecode(await backup.readAsString()),
-        root,
-      );
+      session = await read(backup);
     }
+    await _checkEdits();
+    await _replay(session, _checkpoint);
+    return session;
+  }
+
+  Future<void> _replay(CullingSession session, String? checkpoint) async {
+    if (checkpoint != null && await _edits.exists()) {
+      await for (final row in journalRows(_edits)) {
+        if (row['checkpoint'] != checkpoint) continue;
+        session.index = row['index'] as int;
+        for (final entry in jsonMap(row['marks']).entries) {
+          final i = int.parse(entry.key);
+          if (i < 0 ||
+              i >= session.plan.items.length ||
+              session.isLocked(session.plan.items[i])) {
+            throw const FormatException('选片变更超出可编辑范围');
+          }
+          final path = session.plan.items[i].jpg.path;
+          if (entry.value == null) {
+            session.decisions.remove(path);
+          } else {
+            session.decisions[path] = PickDecision.values.byName(
+              entry.value as String,
+            );
+          }
+        }
+      }
+      session.validate(root);
+    }
+  }
+
+  Future<void> _checkEdits() async {
+    final type = await FileSystemEntity.type(_edits.path, followLinks: false);
+    if (type != FileSystemEntityType.notFound &&
+        type != FileSystemEntityType.file) {
+      throw const FormatException('选片变更记录不是普通文件');
+    }
+  }
+
+  Future<void> saveEdits(int index, Map<int, PickDecision?> marks) {
+    final values = {
+      for (final entry in marks.entries)
+        entry.key.toString(): entry.value?.name,
+    };
+    // Serialize with checkpoints. A failed delta requires a full save.
+    return _saves = _saves.then((_) async {
+      if (_checkpoint == null) throw StateError('缺少选片快照');
+      await _checkEdits();
+      final row = jsonEncode({
+        'checkpoint': _checkpoint,
+        'index': index,
+        'marks': values,
+      });
+      await _edits.writeAsString('$row\n', mode: FileMode.append, flush: true);
+    });
   }
 
   Future<void> save(CullingSession session) {
     session.validate(root);
-    final json = jsonEncode(session.toJson());
+    final checkpoint = taskId();
+    final json = jsonEncode({...session.toJson(), 'checkpoint': checkpoint});
     _saves = _saves.catchError((Object _) {}).then((_) async {
+      await _checkEdits();
       if (await stateFile.exists()) {
         try {
-          final previous = await stateFile.readAsString();
-          CullingSession.fromJson(jsonDecode(previous), root);
+          var previous = await stateFile.readAsString();
+          final data = jsonMap(jsonDecode(previous));
+          final baseline = CullingSession.fromJson(data, root);
+          if (await _edits.exists()) {
+            await _replay(baseline, data['checkpoint'] as String?);
+            previous = jsonEncode(baseline.toJson());
+          }
           await _replace(File('${stateFile.path}.bak'), previous);
         } on FormatException {
           /* keep the valid backup */
         }
       }
       await _replace(stateFile, json);
+      _checkpoint = checkpoint;
+      if (await _edits.exists()) await _edits.delete();
     });
     return _saves;
   }

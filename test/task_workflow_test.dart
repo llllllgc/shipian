@@ -491,9 +491,12 @@ void main() {
       await c.cleanSources();
       await c.restoreSources({});
       expect(c.canRestore, isFalse);
+      expect(c.lastWasCleanup, isFalse);
       await c.cleanSources();
+      expect(c.lastWasCleanup, isTrue);
       expect(c.error, isNull);
       c = await restart(c);
+      expect(c.lastWasCleanup, isTrue);
       expect(c.canRestore, isTrue);
       expect(c.removedSources.length, 2);
       expect(await File(p.join(jpg, 'DSC_1.jpg')).exists(), isFalse);

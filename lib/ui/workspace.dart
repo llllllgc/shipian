@@ -37,13 +37,13 @@ class WorkspaceFrame extends StatelessWidget {
       children: [
         Container(
           width: MediaQuery.sizeOf(context).width < 1150 ? 176 : 208,
-          color: Palette.sidebar,
+          color: context.palette.sidebar,
           padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const SizedBox(
-                height: 60,
+              SizedBox(
+                height: 56,
                 child: Padding(
                   padding: EdgeInsets.symmetric(horizontal: 8),
                   child: Row(
@@ -52,7 +52,7 @@ class WorkspaceFrame extends StatelessWidget {
                         image: AssetImage('assets/brand/shipian-mark.png'),
                         width: 22,
                         height: 22,
-                        color: Palette.ink,
+                        color: context.palette.ink,
                         excludeFromSemantics: true,
                       ),
                       SizedBox(width: 10),
@@ -97,9 +97,11 @@ class WorkspaceFrame extends StatelessWidget {
               Container(
                 height: 56,
                 padding: const EdgeInsets.symmetric(horizontal: 20),
-                decoration: const BoxDecoration(
-                  color: Palette.surface,
-                  border: Border(bottom: BorderSide(color: Palette.line)),
+                decoration: BoxDecoration(
+                  color: context.palette.surface,
+                  border: Border(
+                    bottom: BorderSide(color: context.palette.line),
+                  ),
                 ),
                 child: Row(
                   children: [
@@ -140,10 +142,10 @@ class SidebarHeading extends StatelessWidget {
     padding: const EdgeInsets.fromLTRB(8, 8, 8, 6),
     child: Text(
       label,
-      style: const TextStyle(
+      style: TextStyle(
         fontSize: 11,
         fontWeight: FontWeight.w600,
-        color: Palette.muted,
+        color: context.palette.muted,
       ),
     ),
   );
@@ -172,7 +174,7 @@ class SidebarRow extends StatelessWidget {
       selected: selected,
       button: true,
       child: Material(
-        color: selected ? Palette.selection : Colors.transparent,
+        color: selected ? context.palette.selection : Colors.transparent,
         borderRadius: BorderRadius.circular(7),
         child: InkWell(
           onTap: onTap,
@@ -181,7 +183,11 @@ class SidebarRow extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             child: Row(
               children: [
-                Icon(icon, size: 17, color: Palette.ink),
+                Icon(
+                  icon,
+                  size: 17,
+                  color: selected ? context.palette.ink : context.palette.muted,
+                ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -203,18 +209,37 @@ class SidebarRow extends StatelessWidget {
                           detail!,
                           overflow: TextOverflow.ellipsis,
                           maxLines: 1,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
-                            color: Palette.muted,
+                            color: context.palette.muted,
                           ),
                         ),
                     ],
                   ),
                 ),
                 if (count != null)
-                  Text(
-                    '$count',
-                    style: const TextStyle(fontSize: 12, color: Palette.muted),
+                  Container(
+                    constraints: const BoxConstraints(minWidth: 22),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? context.palette.panel
+                          : context.palette.ink.withValues(alpha: .06),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      '$count',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: context.palette.ink,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
                   ),
               ],
             ),
@@ -242,10 +267,10 @@ class WorkspaceEmpty extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const Icon(
+          Icon(
             Icons.photo_library_outlined,
             size: 38,
-            color: Palette.muted,
+            color: context.palette.muted,
           ),
           const SizedBox(height: 16),
           Text(
@@ -256,7 +281,7 @@ class WorkspaceEmpty extends StatelessWidget {
           Text(
             hint,
             textAlign: TextAlign.center,
-            style: const TextStyle(fontSize: 13, color: Palette.muted),
+            style: TextStyle(fontSize: 13, color: context.palette.muted),
           ),
           if (action != null) ...[const SizedBox(height: 20), action!],
         ],

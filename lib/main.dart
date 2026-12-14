@@ -10,6 +10,7 @@ import 'platform/desktop_lifecycle.dart';
 import 'user_settings.dart';
 import 'ui/user_settings.dart';
 import 'package:flutter/services.dart';
+import 'dart:io' show Platform;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -19,6 +20,19 @@ Future<void> main() async {
   );
   final culling = await CullingController.open();
   final settings = await UserSettingsController.open();
+  if (Platform.isMacOS) {
+    void updateWindow() {
+      unawaited(
+        _RawPickerAppState.settingsChannel.invokeMethod<void>(
+          'setAppearance',
+          settings.value.themeMode.name,
+        ),
+      );
+    }
+
+    settings.addListener(updateWindow);
+    updateWindow();
+  }
   attachDesktopLifecycle(controller, culling: culling, settings: settings);
   runApp(
     RawPickerApp(
@@ -110,14 +124,19 @@ class _RawPickerAppState extends State<RawPickerApp> {
             },
           ),
         },
-        child: MaterialApp(
-          navigatorKey: navigator,
-          title: '拾片',
-          debugShowCheckedModeBanner: false,
-          theme: Palette.theme,
-          home: CullingHome(
-            controller: widget.cullingController,
-            legacyController: widget.controller,
+        child: Builder(
+          builder: (context) => MaterialApp(
+            themeAnimationDuration: Duration.zero,
+            themeMode: UserSettingsScope.valuesOf(context).themeMode,
+            darkTheme: Palette.darkTheme,
+            navigatorKey: navigator,
+            title: '拾片',
+            debugShowCheckedModeBanner: false,
+            theme: Palette.theme,
+            home: CullingHome(
+              controller: widget.cullingController,
+              legacyController: widget.controller,
+            ),
           ),
         ),
       ),

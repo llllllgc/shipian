@@ -1,12 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'core/task_snapshot.dart';
+import 'core/smart_culling.dart';
 
 class UserPreferences {
   const UserPreferences({
+    this.screening = const ScreeningOptions(),
+    this.themeMode = ThemeMode.system,
     this.autoAdvance = true,
     this.preloadAdjacent = true,
     this.keepDetailCache = true,
@@ -15,10 +19,14 @@ class UserPreferences {
     this.openSelectedFolder = false,
   });
 
+  final ScreeningOptions screening;
+  final ThemeMode themeMode;
   final bool autoAdvance, preloadAdjacent, keepDetailCache;
   final bool syncComparison, showHints, openSelectedFolder;
 
-  Map<String, bool> toJson() => {
+  Map<String, Object> toJson() => {
+    ...screening.toJson(),
+    'themeMode': themeMode.name,
     'autoAdvance': autoAdvance,
     'preloadAdjacent': preloadAdjacent,
     'keepDetailCache': keepDetailCache,
@@ -29,6 +37,12 @@ class UserPreferences {
 
   factory UserPreferences.fromJson(Map<String, dynamic> json) =>
       UserPreferences(
+        screening: ScreeningOptions.fromJson(json),
+        themeMode: switch (json['themeMode']) {
+          'dark' => ThemeMode.dark,
+          'light' => ThemeMode.light,
+          _ => ThemeMode.system,
+        },
         autoAdvance: json['autoAdvance'] as bool? ?? true,
         preloadAdjacent: json['preloadAdjacent'] as bool? ?? true,
         keepDetailCache: json['keepDetailCache'] as bool? ?? true,

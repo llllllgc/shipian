@@ -8,6 +8,7 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 
 #ifdef __APPLE__
 #include <CoreGraphics/CoreGraphics.h>
@@ -128,21 +129,61 @@ static void encode(const wchar_t* path, bool png, int quality,
 }
 #endif
 
+template <size_t N>
+static void print_string(const char (&value)[N]) {
+  putchar('"');
+  for (unsigned char c : value) {
+    if (!c) break;
+    if (c == '"' || c == '\\') putchar('\\');
+    if (c >= 32) putchar(c);
+  }
+  putchar('"');
+}
+
+static double positive(double value) {
+  return std::isfinite(value) && value > 0 ? value : 0;
+}
+
+static void print_info(const libraw_data_t& data) {
+  const auto& exposure = data.other;
+  const auto& size = data.sizes;
+  const bool rotated = (size.flip & 4) != 0;
+  char date[24] = {};
+  if (exposure.timestamp > 0) {
+    if (auto local = std::localtime(&exposure.timestamp)) {
+      std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", local);
+    }
+  }
+  printf("{\"width\":%d,\"height\":%d,\"iso\":%g,\"aperture\":%g,"
+         "\"shutter\":%g,\"focal\":%g,\"date\":\"%s\",\"make\":",
+         rotated ? size.height : size.width, rotated ? size.width : size.height,
+         positive(exposure.iso_speed), positive(exposure.aperture),
+         positive(exposure.shutter), positive(exposure.focal_len), date);
+  print_string(data.idata.make);
+  fputs(",\"model\":", stdout);
+  print_string(data.idata.model);
+  fputs(",\"lens\":", stdout);
+  print_string(data.lens.Lens);
+  puts("}");
+}
+
 // A separate process bounds decoder failures and permits immediate cancellation.
 #ifdef __APPLE__
 int main(int argc, char** argv) {
+  const bool info = argc == 3 && strcmp(argv[2], "--info") == 0;
   const bool png = argc == 5 && strcmp(argv[3], "png") == 0;
   const bool preview = argc == 5 && strcmp(argv[3], "preview") == 0;
   const int quality = argc == 5 ? atoi(argv[4]) : 0;
   const bool valid_format = argc == 5 && (png || preview || strcmp(argv[3], "jpg") == 0);
 #else
 int wmain(int argc, wchar_t** argv) {
+  const bool info = argc == 3 && wcscmp(argv[2], L"--info") == 0;
   const bool png = argc == 5 && wcscmp(argv[3], L"png") == 0;
   const bool preview = argc == 5 && wcscmp(argv[3], L"preview") == 0;
   const int quality = argc == 5 ? _wtoi(argv[4]) : 0;
   const bool valid_format = argc == 5 && (png || preview || wcscmp(argv[3], L"jpg") == 0);
 #endif
-  if (!valid_format || quality < 1 || quality > 100) {
+  if (!info && (!valid_format || quality < 1 || quality > 100)) {
     fputs("Usage: shipian_raw_converter input output jpg|png|preview quality\n", stderr);
     return 2;
   }
@@ -154,6 +195,10 @@ int wmain(int argc, wchar_t** argv) {
     raw.imgdata.params.output_bps = 8;
     raw.imgdata.params.user_qual = 3; // full-resolution AHD; no embedded preview
     require_raw(raw.open_file(argv[1]));
+    if (info) {
+      print_info(raw.imgdata);
+      return 0;
+    }
     if (preview && std::max(raw.imgdata.sizes.width, raw.imgdata.sizes.height) > 3000) {
       raw.imgdata.params.half_size = 1;
     }

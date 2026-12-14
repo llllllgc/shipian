@@ -17,8 +17,11 @@ Future<TaskAction?> showTaskHistory(
       width: 520,
       height: min(380, max(90, tasks.length * 72)).toDouble(),
       child: tasks.isEmpty
-          ? const Center(
-              child: Text('暂无任务', style: TextStyle(color: Palette.muted)),
+          ? Center(
+              child: Text(
+                '暂无任务',
+                style: TextStyle(color: context.palette.muted),
+              ),
             )
           : ListView.builder(
               itemCount: tasks.length,
@@ -48,7 +51,10 @@ Future<TaskAction?> showTaskHistory(
                   ),
                   subtitle: Text(
                     '$date · $status',
-                    style: const TextStyle(fontSize: 12, color: Palette.muted),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: context.palette.muted,
+                    ),
                   ),
                   trailing: const Icon(Icons.chevron_right, size: 17),
                   onTap: () =>
@@ -92,9 +98,9 @@ Future<Map<String, ConflictAction>?> showRestoreConfirmation(
             children: [
               Text('$raw RAW + ${preview.targets.length - raw} JPG'),
               const SizedBox(height: 8),
-              const Text(
+              Text(
                 '归档保留；同名文件不覆盖。',
-                style: TextStyle(fontSize: 12, color: Palette.muted),
+                style: TextStyle(fontSize: 12, color: context.palette.muted),
               ),
               const SizedBox(height: 16),
               SizedBox(
@@ -125,9 +131,9 @@ Future<Map<String, ConflictAction>?> showRestoreConfirmation(
                                     padding: const EdgeInsets.only(top: 5),
                                     child: Text(
                                       '原位置 ${conflict.existingBytes < 0 ? '目录或链接' : formatBytes(conflict.existingBytes)} / 归档 ${formatBytes(receipt.source.size)}',
-                                      style: const TextStyle(
+                                      style: TextStyle(
                                         fontSize: 11,
-                                        color: Palette.amber,
+                                        color: context.palette.amber,
                                       ),
                                     ),
                                   ),
@@ -139,9 +145,9 @@ Future<Map<String, ConflictAction>?> showRestoreConfirmation(
                             DropdownButton<ConflictAction>(
                               value: decisions[path] ?? ConflictAction.skip,
                               underline: const SizedBox(),
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
-                                color: Palette.ink,
+                                color: context.palette.ink,
                               ),
                               items: const [
                                 DropdownMenuItem(

@@ -21,6 +21,7 @@ class TaskSnapshot {
     this.archive,
     this.cleanup,
     this.restore,
+    this.lastWasCleanup = false,
     this.bookmarks = const {},
     this.selectedIndex,
     this.filter = '全部',
@@ -34,6 +35,7 @@ class TaskSnapshot {
   final ExportResult? archive;
   final CleanupResult? cleanup;
   final RestoreResult? restore;
+  final bool lastWasCleanup;
   final Map<String, String> bookmarks;
   final int? selectedIndex;
   final String filter, query, phase;
@@ -53,6 +55,7 @@ class TaskSnapshot {
     'rawRoot': rawRoot,
     'outputRoot': outputRoot,
     'phase': phase,
+    'lastWasCleanup': lastWasCleanup,
     'bookmarks': bookmarks,
     'selectedIndex': selectedIndex,
     'filter': filter,
@@ -116,6 +119,7 @@ class TaskSnapshot {
       selectedIndex: j['selectedIndex'] as int?,
       filter: j['filter'] as String? ?? '全部',
       query: j['query'] as String? ?? '',
+      lastWasCleanup: j['lastWasCleanup'] as bool? ?? (r == null && c != null),
       phase: j['phase'] as String? ?? 'idle',
     );
     validateSnapshot(snapshot);
