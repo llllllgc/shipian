@@ -1,5 +1,17 @@
 import Cocoa
+import CryptoKit
 import FlutterMacOS
+
+// Stream originals off the UI thread, without loading a full RAW into RAM.
+func photoDigest(_ path: String) throws -> String {
+  let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+  defer { try? file.close() }
+  var hasher = SHA256()
+  while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty {
+    hasher.update(data: data)
+  }
+  return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+}
 
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var scopedURLs: [String: URL] = [:]
@@ -57,6 +69,22 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       default: self?.appearance = nil
       }
       result(nil)
+    }
+    let digestQueue = DispatchQueue(label: "shipian.digest", qos: .userInitiated)
+    let digest = FlutterMethodChannel(name: "shipian/digest", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    digest.setMethodCallHandler { call, result in
+      guard call.method == "sha256", let path = call.arguments as? String else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      digestQueue.async {
+        do {
+          let value = try photoDigest(path)
+          DispatchQueue.main.async { result(value) }
+        } catch {
+          DispatchQueue.main.async { result(FlutterError(code: "digest", message: error.localizedDescription, details: nil)) }
+        }
+      }
     }
     let queue = DispatchQueue(label: "shipian.analysis", qos: .utility)
     smartChannel = FlutterMethodChannel(name: "shipian/smart", binaryMessenger: flutterViewController.engine.binaryMessenger)

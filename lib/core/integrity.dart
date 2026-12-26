@@ -27,3 +27,19 @@ Future<String> hashFile(File file, CancellationToken token) async {
   });
   return (await sha256.bind(chunks).first).toString();
 }
+
+// The desktop app installs the streaming CryptoKit worker on macOS.
+// CLI tools and other platforms use the identical Dart SHA-256 format.
+Future<String> Function(String path)? nativePhotoDigest;
+
+Future<String> photoHash(File file, CancellationToken token) async {
+  final worker = nativePhotoDigest;
+  if (worker == null) return hashFile(file, token);
+  token.check();
+  final digest = await worker(file.path);
+  token.check();
+  if (!RegExp(r'^[a-f0-9]{64}$').hasMatch(digest)) {
+    throw FileSystemException('文件校验失败', file.path);
+  }
+  return digest;
+}

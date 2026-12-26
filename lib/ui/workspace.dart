@@ -20,10 +20,12 @@ class WorkspaceFrame extends StatelessWidget {
     required this.tools,
     required this.title,
     required this.content,
+    this.hideSidebar = false,
     this.toolbar = const [],
     this.notice,
     this.footer,
   });
+  final bool hideSidebar;
   final WorkspaceMode mode;
   final VoidCallback? onSwitch;
   final Widget sidebar, tools, content;
@@ -35,62 +37,64 @@ class WorkspaceFrame extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
     body: Row(
       children: [
-        Container(
-          width: MediaQuery.sizeOf(context).width < 1150 ? 176 : 208,
-          color: context.palette.sidebar,
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SizedBox(
-                height: 56,
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 8),
-                  child: Row(
-                    children: [
-                      Image(
-                        image: AssetImage('assets/brand/shipian-mark.png'),
-                        width: 22,
-                        height: 22,
-                        color: context.palette.ink,
-                        excludeFromSemantics: true,
-                      ),
-                      SizedBox(width: 10),
-                      Text(
-                        '拾片',
-                        style: TextStyle(
-                          fontSize: 19,
-                          fontWeight: FontWeight.w600,
+        if (!hideSidebar) ...[
+          Container(
+            width: MediaQuery.sizeOf(context).width < 1150 ? 176 : 208,
+            color: context.palette.sidebar,
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  height: 56,
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 8),
+                    child: Row(
+                      children: [
+                        Image(
+                          image: AssetImage('assets/brand/shipian-mark.png'),
+                          width: 22,
+                          height: 22,
+                          color: context.palette.ink,
+                          excludeFromSemantics: true,
                         ),
-                      ),
-                    ],
+                        SizedBox(width: 10),
+                        Text(
+                          '拾片',
+                          style: TextStyle(
+                            fontSize: 19,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-              for (final entry in WorkspaceMode.values)
-                SidebarRow(
-                  label: entry.label,
-                  icon: entry.icon,
-                  selected: entry == mode,
-                  onTap: entry == mode ? () {} : onSwitch,
-                ),
-              const SizedBox(height: 20),
-              Expanded(child: SingleChildScrollView(child: sidebar)),
-              const Divider(),
-              const SizedBox(height: 6),
-              tools,
-              if (UserSettingsScope.controllerOf(context) != null)
-                SidebarRow(
-                  label: '设置',
-                  icon: Icons.settings_outlined,
-                  tooltip: '设置（⌘, / Ctrl+,）',
-                  onTap: () =>
-                      Actions.invoke(context, const OpenSettingsIntent()),
-                ),
-            ],
+                for (final entry in WorkspaceMode.values)
+                  SidebarRow(
+                    label: entry.label,
+                    icon: entry.icon,
+                    selected: entry == mode,
+                    onTap: entry == mode ? () {} : onSwitch,
+                  ),
+                const SizedBox(height: 20),
+                Expanded(child: SingleChildScrollView(child: sidebar)),
+                const Divider(),
+                const SizedBox(height: 6),
+                tools,
+                if (UserSettingsScope.controllerOf(context) != null)
+                  SidebarRow(
+                    label: '设置',
+                    icon: Icons.settings_outlined,
+                    tooltip: '设置（⌘, / Ctrl+,）',
+                    onTap: () =>
+                        Actions.invoke(context, const OpenSettingsIntent()),
+                  ),
+              ],
+            ),
           ),
-        ),
-        const VerticalDivider(width: 1),
+          const VerticalDivider(width: 1),
+        ],
         Expanded(
           child: Column(
             children: [

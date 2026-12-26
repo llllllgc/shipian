@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:unorm_dart/unorm_dart.dart' as unicode;
 import 'atomic_commit.dart';
@@ -76,6 +77,20 @@ class CullingSession {
   final Map<String, PickDecision> decisions;
   final Set<String> skippedRaw;
   final Map<String, CullMove> moved = {};
+  // Keys always refer to original paths, even after an atomic move.
+  final digests = <String, String>{};
+  final verifiedChanges = <String, int>{};
+  final problems = <String, String>{};
+  final acceptedEdits = <String, String>{};
+  final review = <String>{};
+  final changedDigests = <String, String>{};
+  int verifiedByMetadata = 0;
+  bool affected(MatchItem item) =>
+      problems.containsKey(item.jpg.path) ||
+      item.candidates.any((raw) => problems.containsKey(raw.path));
+  bool get blocked =>
+      problems.keys.any((path) => !acceptedEdits.containsKey(path)) ||
+      review.isNotEmpty;
   int index;
   bool started, finished, undoing;
   List<String> get folders => [
@@ -215,6 +230,10 @@ class CullingSession {
   Map<String, Object?> toJson() => {
     'version': 1,
     'plan': encodePlan(plan),
+    'digests': digests,
+    'verifiedChanges': verifiedChanges,
+    'acceptedEdits': acceptedEdits,
+    'review': review.toList(),
     'raws': raws.map((r) => r.toJson()).toList(),
     'decisions': decisions.map((key, value) => MapEntry(key, value.name)),
     'skippedRaw': skippedRaw.toList(),
@@ -248,6 +267,16 @@ class CullingSession {
           ? null
           : Set<String>.from(j['organizationScope'] as List),
     );
+    session.digests.addAll(
+      Map<String, String>.from(j['digests'] as Map? ?? {}),
+    );
+    session.verifiedChanges.addAll(
+      Map<String, int>.from(j['verifiedChanges'] as Map? ?? {}),
+    );
+    session.acceptedEdits.addAll(
+      Map<String, String>.from(j['acceptedEdits'] as Map? ?? {}),
+    );
+    session.review.addAll(List<String>.from(j['review'] as List? ?? []));
     session.validate(root);
     return session;
   }
@@ -333,16 +362,26 @@ Future<CullingSession> scanCullingFolder(
   String directory,
   CancellationToken token, {
   CullingSession? appendTo,
+  void Function(int count)? onScan,
 }) async {
   final root = await canonicalDirectory(directory);
+  final locked = appendTo == null
+      ? <MatchItem>[]
+      : appendTo.plan.items.where(appendTo.isLocked).toList();
+  final frozenRaws = {
+    for (final item in locked)
+      for (final raw in item.candidates) raw.path,
+  };
   final known = {
     if (appendTo != null) ...[
-      for (final item in appendTo.plan.items) item.jpg.path,
-      for (final raw in appendTo.raws) raw.path,
+      for (final item in locked) item.jpg.path,
+      ...frozenRaws,
       for (final move in appendTo.moved.values) p.join(root, move.destination),
     ],
   };
   final jpgs = <PhotoFile>[], raws = <PhotoFile>[];
+  final digests = <String, String>{}, stamps = <String, int>{};
+  final missing = <String, String>{};
   final pending = [Directory(root)];
   while (pending.isNotEmpty) {
     token.check();
@@ -372,11 +411,38 @@ Future<CullingSession> scanCullingFolder(
         size: stat.size,
         modifiedMicros: stat.modified.microsecondsSinceEpoch,
       );
+      onScan?.call(digests.length + 1);
+      digests[file.path] = await photoHash(entity, token);
+      final after = await entity.stat();
+      if (stat.changed != after.changed ||
+          stat.size != after.size ||
+          stat.modified != after.modified) {
+        throw FileSystemException('扫描时照片发生变化，请刷新项目', file.path);
+      }
+      stamps[file.path] = stat.changed.microsecondsSinceEpoch;
       (jpg ? jpgs : raws).add(file);
     }
   }
-  if (jpgs.isEmpty && raws.isEmpty) {
-    if (appendTo != null) return appendTo;
+  if (appendTo != null) {
+    // Retain a missing source and its decision until it is located.
+    for (final photo in [
+      ...appendTo.raws,
+      for (final item in appendTo.plan.items)
+        if (!appendTo.isRawEntry(item)) item.jpg,
+    ]) {
+      if (known.contains(photo.path) || digests.containsKey(photo.path)) {
+        continue;
+      }
+      missing[photo.path] = '文件缺失';
+      (rawExtensions.contains(p.extension(photo.path).toLowerCase())
+              ? raws
+              : jpgs)
+          .add(photo);
+      final previous = appendTo.digests[photo.path];
+      if (previous != null) digests[photo.path] = previous;
+    }
+  }
+  if (jpgs.isEmpty && raws.isEmpty && locked.isEmpty) {
     throw const FormatException('源文件夹中没有 JPG / JPEG 或 RAW');
   }
   jpgs.sort((a, b) => a.relativePath.compareTo(b.relativePath));
@@ -409,29 +475,98 @@ Future<CullingSession> scanCullingFolder(
     raws: raws,
     rawOnly: jpgs.isEmpty,
   )..includeIndependentRaws();
+  scanned.digests.addAll(digests);
+  scanned.verifiedChanges.addAll(stamps);
   if (appendTo == null) return scanned;
-  // Keep original indices and RAW associations used by the move journal.
-  final previous = appendTo.plan.items;
-  final combinedRaws = [...appendTo.raws, ...raws];
-  return CullingSession(
+  final old = appendTo;
+  final byPath = {for (final item in old.plan.items) item.jpg.path: item};
+  final selected = old.plan.items[old.index].jpg.path;
+  final combinedRaws = [
+    for (final raw in old.raws)
+      if (frozenRaws.contains(raw.path)) raw,
+    ...raws,
+  ];
+  final combined = [...locked];
+  final decisions = {
+    for (final item in locked) item.jpg.path: old.decisions[item.jpg.path]!,
+  };
+  final skipped = {
+    for (final item in locked)
+      if (old.skippedRaw.contains(item.jpg.path)) item.jpg.path,
+  };
+  final review = <String>{};
+  bool same(PhotoFile a, PhotoFile b) =>
+      a.path == b.path &&
+      a.size == b.size &&
+      a.modifiedMicros == b.modifiedMicros &&
+      old.digests[a.path] != null &&
+      old.digests[a.path] == digests[b.path];
+  for (final item in scanned.plan.items) {
+    final path = item.jpg.path, prior = byPath[path];
+    final candidates = {
+      if (prior != null)
+        for (final raw in prior.candidates) raw.path: raw,
+    };
+    final unchanged =
+        prior != null &&
+        same(prior.jpg, item.jpg) &&
+        candidates.length == item.candidates.length &&
+        item.candidates.every(
+          (raw) =>
+              candidates[raw.path] != null && same(candidates[raw.path]!, raw),
+        );
+    if (unchanged) {
+      if (old.decisions.containsKey(path)) {
+        decisions[path] = old.decisions[path]!;
+      }
+      if (old.skippedRaw.contains(path)) skipped.add(path);
+      if (old.review.contains(path)) review.add(path);
+      combined.add(item.choose(prior.chosenPath));
+    } else {
+      combined.add(item);
+    }
+  }
+  var position = combined.indexWhere((i) => i.jpg.path == selected);
+  if (position < 0 ||
+      (position < locked.length && combined.length > locked.length)) {
+    position = combined.length > locked.length ? locked.length : 0;
+  }
+  final next = CullingSession(
     plan: MatchPlan(
       jpgRoot: root,
       rawRoot: root,
-      items: [...previous, ...scanned.plan.items],
+      items: combined,
       rawCount: combinedRaws.length,
     ),
     raws: combinedRaws,
-    rawOnly: appendTo.rawOnly && scanned.rawOnly,
-    index: previous.length,
-    decisions: Map.of(appendTo.decisions),
-    skippedRaw: Set.of(appendTo.skippedRaw),
-    started: true,
-    finished: true,
-    batchId: appendTo.batchId,
-    organizationScope:
-        appendTo.organizationScope ??
-        {for (final item in previous) item.jpg.path},
-  )..moved.addAll(appendTo.moved);
+    rawOnly: combined.every(old.isRawEntry),
+    index: position,
+    decisions: decisions,
+    skippedRaw: skipped,
+    started: old.started,
+    finished: old.finished,
+    batchId: old.batchId,
+    organizationScope: old.started
+        ? {for (final item in locked) item.jpg.path}
+        : null,
+  );
+  next.moved.addAll(old.moved);
+  next.review.addAll(review);
+  next.problems.addAll(
+    {...old.problems}..removeWhere((key, _) => !known.contains(key)),
+  );
+  next.problems.addAll(missing);
+  next.changedDigests.addAll(old.changedDigests);
+  next.acceptedEdits.addAll(old.acceptedEdits);
+  for (final path in known) {
+    if (old.digests[path] != null) next.digests[path] = old.digests[path]!;
+    if (old.verifiedChanges[path] != null) {
+      next.verifiedChanges[path] = old.verifiedChanges[path]!;
+    }
+  }
+  next.digests.addAll(digests);
+  next.verifiedChanges.addAll(stamps);
+  return next;
 }
 
 class CullingStore {
@@ -444,7 +579,38 @@ class CullingStore {
   String? _checkpoint;
   File get _edits => File(p.join(directory.path, '选片变更.jsonl'));
   File get journal => File(p.join(directory.path, '整理记录.jsonl'));
-  static Future<CullingStore> open(String root) async {
+  Directory? _mirror;
+  bool restoredLocal = false, backupFailed = false;
+  File get _localState => File(p.join(_mirror!.path, 'state.json'));
+  File get _localEdits => File(p.join(_mirror!.path, 'marks.jsonl'));
+  File get _localMoves => File(p.join(_mirror!.path, 'moves.jsonl'));
+  Future<void> _backup(
+    Future<void> Function() write, {
+    bool full = false,
+  }) async {
+    if (_mirror == null) return;
+    try {
+      await _mirror!.create(recursive: true);
+      if (await FileSystemEntity.type(_mirror!.path, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        throw const FormatException();
+      }
+      await write();
+      if (full) backupFailed = false;
+    } catch (_) {
+      backupFailed = true;
+    }
+  }
+
+  Future<void> _mirrorRow(File target, String row) async {
+    if (await FileSystemEntity.type(target.path, followLinks: false) ==
+        FileSystemEntityType.link) {
+      throw const FormatException();
+    }
+    await target.writeAsString(row, mode: FileMode.append, flush: true);
+  }
+
+  static Future<CullingStore> open(String root, {Directory? backupRoot}) async {
     final path = p.join(root, _metadataFolder);
     final type = await FileSystemEntity.type(path, followLinks: false);
     if (type == FileSystemEntityType.notFound) {
@@ -463,7 +629,17 @@ class CullingStore {
       throw const FormatException('选片记录目录不能是链接');
     }
     final lease = await TaskStore(Directory(path)).acquire('selection');
-    return CullingStore._(root, Directory(path), lease);
+    final store = CullingStore._(root, Directory(path), lease);
+    if (backupRoot != null) {
+      store._mirror = Directory(
+        p.join(
+          backupRoot.path,
+          '.selection-backups',
+          sha256.convert(utf8.encode(root)).toString(),
+        ),
+      );
+    }
+    return store;
   }
 
   Future<CullingSession?> load() async {
@@ -473,8 +649,9 @@ class CullingStore {
         throw const FormatException('选片状态不能是链接');
       }
     }
-    if (!await stateFile.exists() &&
-        !await File('${stateFile.path}.bak').exists()) {
+    final hasLocal = _mirror != null && await _localState.exists();
+    final backup = File('${stateFile.path}.bak');
+    if (!await stateFile.exists() && !await backup.exists() && !hasLocal) {
       return null;
     }
     Future<CullingSession> read(File file) async {
@@ -484,22 +661,45 @@ class CullingStore {
       return session;
     }
 
-    CullingSession session;
-    try {
-      session = await read(stateFile);
-    } catch (_) {
-      final backup = File('${stateFile.path}.bak');
-      if (!await backup.exists()) rethrow;
-      session = await read(backup);
-    }
     await _checkEdits();
-    await _replay(session, _checkpoint);
-    return session;
+    Object? failure;
+    for (final file in [stateFile, if (hasLocal) _localState, backup]) {
+      if (!await file.exists()) continue;
+      try {
+        final session = await read(file);
+        final local = hasLocal && file.path == _localState.path;
+        await _replay(session, _checkpoint, local ? _localEdits : _edits);
+        if (local) {
+          restoredLocal = true;
+          session.verifiedChanges.clear();
+          // A backup may belong to an earlier use of this folder.
+          // Never authorize a move based solely on recovered decisions.
+          session.review.addAll(
+            session.plan.items
+                .where(
+                  (i) =>
+                      !session.isLocked(i) &&
+                      session.decisions.containsKey(i.jpg.path),
+                )
+                .map((i) => i.jpg.path),
+          );
+        }
+        return session;
+      } catch (e) {
+        failure ??= e;
+      }
+    }
+    throw failure ?? const FormatException('无法恢复选片记录');
   }
 
-  Future<void> _replay(CullingSession session, String? checkpoint) async {
-    if (checkpoint != null && await _edits.exists()) {
-      await for (final row in journalRows(_edits)) {
+  Future<void> _replay(
+    CullingSession session,
+    String? checkpoint, [
+    File? source,
+  ]) async {
+    final edits = source ?? _edits;
+    if (checkpoint != null && await edits.exists()) {
+      await for (final row in journalRows(edits)) {
         if (row['checkpoint'] != checkpoint) continue;
         session.index = row['index'] as int;
         for (final entry in jsonMap(row['marks']).entries) {
@@ -546,6 +746,7 @@ class CullingStore {
         'marks': values,
       });
       await _edits.writeAsString('$row\n', mode: FileMode.append, flush: true);
+      await _backup(() => _mirrorRow(_localEdits, '$row\n'));
     });
   }
 
@@ -572,6 +773,23 @@ class CullingStore {
       await _replace(stateFile, json);
       _checkpoint = checkpoint;
       if (await _edits.exists()) await _edits.delete();
+      await _backup(() async {
+        if (await journal.exists()) {
+          if (await FileSystemEntity.type(journal.path, followLinks: false) !=
+              FileSystemEntityType.file) {
+            throw const FormatException();
+          }
+          if (backupFailed ||
+              !await _localMoves.exists() ||
+              await _localMoves.length() != await journal.length()) {
+            await _replace(_localMoves, await journal.readAsString());
+          }
+        } else if (!session.started && await _localMoves.exists()) {
+          await _localMoves.delete();
+        }
+        await _replace(_localState, json);
+        if (await _localEdits.exists()) await _localEdits.delete();
+      }, full: true);
     });
     return _saves;
   }
@@ -596,15 +814,31 @@ class CullingStore {
         FileSystemEntityType.link) {
       throw const FormatException('整理记录不能是链接');
     }
-    await journal.writeAsString(
-      '${jsonEncode({'event': event, 'batchId': batchId, ...move.toJson()})}\n',
-      mode: FileMode.append,
-      flush: true,
-    );
+    final row =
+        '${jsonEncode({'event': event, 'batchId': batchId, ...move.toJson()})}\n';
+    await journal.writeAsString(row, mode: FileMode.append, flush: true);
+    await _backup(() => _mirrorRow(_localMoves, row));
   }
 
   Future<List<(String, CullMove)>> readMoves(String? batchId) async {
-    if (!await journal.exists()) return [];
+    if (!await journal.exists()) {
+      if (!restoredLocal || !await _localMoves.exists()) return [];
+      if (await FileSystemEntity.type(_localMoves.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw const FormatException('备份记录无效');
+      }
+      final temporary = File('${journal.path}.${taskId()}.tmp');
+      try {
+        await temporary.create(exclusive: true);
+        await temporary.writeAsBytes(
+          await _localMoves.readAsBytes(),
+          flush: true,
+        );
+        commitWithoutReplacing(temporary.path, journal.path);
+      } finally {
+        if (await temporary.exists()) await temporary.delete();
+      }
+    }
     if (await FileSystemEntity.type(journal.path, followLinks: false) !=
         FileSystemEntityType.file) {
       throw const FormatException('整理记录无效');
@@ -651,6 +885,93 @@ class CullingStore {
 }
 
 class CullingOrganizer {
+  Future<void> inspectPending(
+    CullingSession state,
+    CancellationToken token,
+  ) async {
+    final visited = <String>{}, legacy = <String>{};
+    for (final item in state.plan.items) {
+      if (state.isLocked(item)) continue;
+      for (final file in [item.jpg, ...item.candidates]) {
+        token.check();
+        final key = file.path;
+        if (visited.add(key)) {
+          final previous = state.digests[key];
+          if (previous == null) legacy.add(key);
+          try {
+            await checkSnapshot(file, state.root);
+            final source = File(key);
+            final stamp = (await source.stat()).changed.microsecondsSinceEpoch;
+            if (previous == null ||
+                !Platform.isMacOS ||
+                state.verifiedChanges[key] != stamp) {
+              final actual = await photoHash(source, token);
+              if (previous != null && previous != actual) {
+                state.problems[key] = '内容变化，请刷新项目';
+              } else {
+                state.digests[key] = actual;
+                state.verifiedChanges[key] = stamp;
+              }
+            }
+          } on FileSystemException {
+            state.problems[key] = await File(key).exists()
+                ? '文件变化，请刷新项目'
+                : '文件缺失';
+          }
+        }
+        if (legacy.contains(key) &&
+            state.decisions.containsKey(item.jpg.path)) {
+          state.review.add(item.jpg.path);
+        }
+      }
+    }
+  }
+
+  Future<void> locate(
+    CullingSession state,
+    String path,
+    File source,
+    CancellationToken token,
+  ) async {
+    final digest = state.moved[path]?.sha256 ?? state.digests[path];
+    if (state.problems[path] != '文件缺失' || digest == null) {
+      throw const FormatException('缺少可核对的文件记录');
+    }
+    final relative =
+        state.moved[path]?.destination ?? p.relative(path, from: state.root);
+    validateRelative(relative);
+    await _parent(state.root, p.dirname(relative), create: true);
+    final target = File(p.join(state.root, relative));
+    final temp = File('${target.path}.${taskId()}.tmp');
+    await temp.create(exclusive: true);
+    try {
+      await source
+          .openRead()
+          .map((bytes) {
+            token.check();
+            return bytes;
+          })
+          .pipe(temp.openWrite());
+      if (await photoHash(temp, token) != digest) {
+        throw const FormatException('内容与原片不一致，未恢复');
+      }
+      final photo =
+          state.moved[path]?.source ??
+          [
+            ...state.raws,
+            ...state.plan.items.map((i) => i.jpg),
+          ].firstWhere((f) => f.path == path);
+      await temp.setLastModified(
+        DateTime.fromMicrosecondsSinceEpoch(photo.modifiedMicros),
+      );
+      token.check();
+      await _parent(state.root, p.dirname(relative), create: false);
+      commitWithoutReplacing(temp.path, target.path);
+    } finally {
+      if (await temp.exists()) await temp.delete();
+    }
+  }
+
   Future<void> recover(
     CullingSession session,
     CullingStore store,
@@ -659,6 +980,8 @@ class CullingOrganizer {
     final expected = {for (final move in session.moves) move.source.path: move};
     final recorded = await store.readMoves(session.batchId);
     final recovered = <String, CullMove>{};
+    final problems = <String, String>{}, changes = <String, String>{};
+    session.verifiedByMetadata = 0;
     if (!session.started && recorded.isNotEmpty) {
       if (session.processed != session.plan.items.length ||
           session.conflicts > 0) {
@@ -693,21 +1016,61 @@ class CullingOrganizer {
         target,
         followLinks: false,
       );
+      final key = move.source.path;
       if (sourceType == FileSystemEntityType.notFound &&
           targetType == FileSystemEntityType.file &&
-          p.equals(await File(target).resolveSymbolicLinks(), target) &&
-          await hashFile(File(target), token) == move.sha256) {
-        recovered[move.source.path] = move;
+          p.equals(await File(target).resolveSymbolicLinks(), target)) {
+        final file = File(target);
+        final stat = await file.stat();
+        final stamp = stat.changed.microsecondsSinceEpoch;
+        final unchanged =
+            stat.size == move.source.size &&
+            stat.modified.microsecondsSinceEpoch == move.source.modifiedMicros;
+        if (Platform.isMacOS &&
+            event == 'moved' &&
+            unchanged &&
+            session.finished &&
+            session.verifiedChanges[key] == stamp &&
+            session.digests[key] == move.sha256) {
+          session.verifiedByMetadata++;
+        } else {
+          final actual = await photoHash(file, token);
+          if (actual != move.sha256 || !unchanged) {
+            problems[key] = '已整理文件被修改';
+            changes[key] = actual;
+          } else {
+            session.digests[key] = actual;
+            session.verifiedChanges[key] = stamp;
+          }
+        }
+        recovered[key] = move;
+      } else if (sourceType == FileSystemEntityType.notFound &&
+          targetType == FileSystemEntityType.notFound &&
+          event == 'moved') {
+        problems[key] = '文件缺失';
+        recovered[key] = move;
+      } else if (sourceType == FileSystemEntityType.file &&
+          event == 'moved' &&
+          session.finished) {
+        problems[key] = '原路径被占用';
+        recovered[key] = move;
       } else if (sourceType == FileSystemEntityType.file &&
           targetType == FileSystemEntityType.notFound) {
         await checkSnapshot(move.source, session.root);
-        if (await hashFile(File(move.source.path), token) != move.sha256) {
+        if (await photoHash(File(move.source.path), token) != move.sha256) {
           throw const FormatException('整理中断后源文件已变化');
         }
       } else {
         throw FileSystemException('整理记录无法核对，请检查源文件和目标文件', move.source.path);
       }
     }
+    session.problems
+      ..clear()
+      ..addAll(problems);
+    session.changedDigests
+      ..clear()
+      ..addAll(changes);
+    session.acceptedEdits.removeWhere((key, digest) => changes[key] != digest);
     session.moved
       ..clear()
       ..addAll(recovered);
@@ -731,9 +1094,11 @@ class CullingOrganizer {
     void Function(int, int, String)? onProgress,
   }) async {
     session.validate(session.root);
+    if (session.blocked) throw const FormatException('请先处理项目异常或核对旧标记');
     if (session.undoing) throw const FormatException('请先继续撤回本次整理');
     final resuming = session.continuingOrganization;
     await recover(session, store, token);
+    if (session.blocked) throw const FormatException('请先处理项目异常或核对旧标记');
     if (session.undoing) throw const FormatException('请先继续撤回本次整理');
     if ((resuming && session.finished) ||
         session.organizedCount == session.plan.items.length) {
@@ -763,6 +1128,11 @@ class CullingOrganizer {
       token.check();
       await _parent(session.root, p.dirname(move.destination), create: false);
       await checkSnapshot(move.source, session.root);
+      final expected = session.digests[move.source.path];
+      if (expected != null &&
+          await photoHash(File(move.source.path), token) != expected) {
+        throw FileSystemException('原片内容已变化，请刷新项目', move.source.path);
+      }
       final target = p.join(session.root, move.destination);
       if (!p.equals(move.source.path, target) &&
           await FileSystemEntity.type(target, followLinks: false) !=
@@ -792,7 +1162,11 @@ class CullingOrganizer {
       if (!session.moved.containsKey(move.source.path) &&
           !p.equals(move.source.path, target)) {
         await checkSnapshot(move.source, session.root);
-        final digest = await hashFile(File(move.source.path), token);
+        final digest = await photoHash(File(move.source.path), token);
+        if (session.digests[move.source.path] != null &&
+            session.digests[move.source.path] != digest) {
+          throw FileSystemException('移动前原片发生变化，操作已暂停', move.source.path);
+        }
         await checkSnapshot(move.source, session.root);
         await _parent(session.root, p.dirname(move.destination), create: true);
         token.check();
@@ -801,6 +1175,10 @@ class CullingOrganizer {
         commitWithoutReplacing(move.source.path, target);
         session.moved[move.source.path] = receipt;
         await store.append('moved', receipt, batchId: session.batchId);
+        session.digests[move.source.path] = digest;
+        session.verifiedChanges[move.source.path] = (await File(
+          target,
+        ).stat()).changed.microsecondsSinceEpoch;
       }
       onProgress?.call(++done, moves.length, move.source.relativePath);
     }
@@ -844,7 +1222,7 @@ class CullingOrganizer {
       modifiedMicros: move.source.modifiedMicros,
     );
     await checkSnapshot(target, root);
-    if (await hashFile(File(target.path), token) != move.sha256) {
+    if (await photoHash(File(target.path), token) != move.sha256) {
       throw FileSystemException('整理后的文件内容已变化', target.path);
     }
     await checkSnapshot(target, root);

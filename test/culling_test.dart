@@ -541,6 +541,33 @@ void main() {
   );
 
   test(
+    'missing volume reports unsaved edits and reconnect saves marks',
+    () async {
+      await pair('A');
+      final c = CullingController();
+      addTearDown(c.dispose);
+      await c.openSource(root);
+      final offline = await directory.rename('$root-offline');
+      try {
+        c.decide(PickDecision.keep);
+        for (var i = 0; i < 100 && c.error == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(c.error, contains('未保存'));
+        expect(c.kept, 1);
+        expect(await directory.exists(), isFalse);
+      } finally {
+        await offline.rename(root);
+      }
+      expect(await c.prepareToClose(), isTrue);
+      final reopened = CullingController();
+      addTearDown(reopened.dispose);
+      await reopened.openSource(root);
+      expect(reopened.kept, 1);
+    },
+  );
+
+  test(
     'decisions auto-advance, undo, and survive closing and reopening',
     () async {
       await pair('A');
@@ -597,6 +624,282 @@ void main() {
     },
   );
 
+  for (final change in ['late RAW', 'different RAW', 'different JPG']) {
+    test('refresh requires a new decision for $change', () async {
+      final jpg = await file('A.jpg', 'AAAA');
+      final date = DateTime(2023);
+      await jpg.setLastModified(date);
+      if (change != 'late RAW') {
+        await (await file('A.NEF', 'AAAA')).setLastModified(date);
+      }
+      final c = CullingController();
+      addTearDown(c.dispose);
+      await c.openSource(root);
+      c.decide(PickDecision.reject);
+      await (await file(
+        change == 'different JPG' ? 'A.jpg' : 'A.NEF',
+        'BBBB',
+      )).setLastModified(date);
+      await c.rescan();
+      expect(c.error, isNull);
+      expect(c.session!.processed, 0);
+      expect(c.canSort, isFalse);
+      expect(await jpg.exists(), isTrue);
+    });
+  }
+
+  test(
+    'same-size same-date replacement blocks the entire move before commit',
+    () async {
+      await pair('A');
+      final jpg = await file('B.jpg', 'aaaa');
+      await jpg.setLastModified(DateTime(2023));
+      final c = CullingController();
+      addTearDown(c.dispose);
+      await c.openSource(root);
+      c.decide(PickDecision.keep);
+      c.decide(PickDecision.reject);
+      await jpg.writeAsString('bbbb');
+      await jpg.setLastModified(DateTime(2023));
+      await c.organize();
+      expect(c.error, isNotNull);
+      expect(await File(p.join(root, 'A.NEF')).exists(), isTrue);
+      expect(c.session!.moved, isEmpty);
+    },
+  );
+
+  test(
+    'refresh pending photo after first batch preserves completed moves',
+    () async {
+      await pair('A');
+      await pair('B');
+      final c = CullingController();
+      addTearDown(c.dispose);
+      await c.openSource(root);
+      c.decide(PickDecision.keep);
+      await c.organize();
+      c.decide(PickDecision.reject);
+      await file('B.jpg', 'new content');
+      await c.rescan();
+      expect(c.error, isNull);
+      expect(c.session!.processed, 1);
+      expect(c.current!.jpg.name, 'B.jpg');
+      c.decide(PickDecision.keep);
+      await c.organize();
+      expect(c.error, isNull);
+      expect(c.session!.organizedCount, 2);
+      await c.revertOrganization();
+      expect(c.error, isNull);
+      expect(await File(p.join(root, 'B.jpg')).readAsString(), 'new content');
+    },
+  );
+
+  for (final missing in [false, true]) {
+    test(
+      'reopen isolates a ${missing ? "missing" : "modified"} moved file',
+      () async {
+        await pair('A');
+        await pair('B');
+        final first = CullingController();
+        await first.openSource(root);
+        first.decide(PickDecision.keep);
+        await first.organize();
+        await first.prepareToClose();
+        first.dispose();
+        final target = File(p.join(root, allJpgFolder, 'A.jpg'));
+        if (missing) {
+          await target.rename(p.join(root, '.relocated'));
+        } else {
+          await target.writeAsString('edited');
+        }
+        final c = CullingController();
+        addTearDown(c.dispose);
+        await c.openSource(root);
+        expect(c.session, isNotNull, reason: c.error);
+        expect(c.canRevert, isFalse);
+        c.select(1);
+        expect(c.canDecide, isTrue);
+      },
+    );
+  }
+  test(
+    'missing original can only be restored from an identical copy',
+    () async {
+      await pair('A');
+      final c = CullingController();
+      addTearDown(c.dispose);
+      await c.openSource(root);
+      c.decide(PickDecision.keep);
+      await c.organize();
+      final path = p.join(root, 'A.NEF');
+      final target = File(p.join(root, pickedRawFolder, 'A.NEF'));
+      final original = await target.rename(p.join(root, '.original'));
+      await c.rescan();
+      expect(c.session!.problems[path], '文件缺失');
+      await c.locate(path, await file('.wrong', 'incorrect'));
+      expect(c.error, contains('不一致'));
+      expect(await target.exists(), isFalse);
+      await c.locate(path, original);
+      expect(c.error, isNull);
+      expect(await original.exists(), isTrue);
+      expect(await target.readAsString(), 'RAW:A');
+      expect(c.session!.problems, isEmpty);
+      expect(c.canRevert, isTrue);
+      await c.revertOrganization();
+      expect(c.error, isNull);
+      expect(await File(path).readAsString(), 'RAW:A');
+    },
+  );
+
+  test(
+    'confirmed external edits allow pending batch and still prevent undo',
+    () async {
+      await pair('A');
+      await pair('B');
+      final c = CullingController();
+      addTearDown(c.dispose);
+      await c.openSource(root);
+      c.decide(PickDecision.keep);
+      await c.organize();
+      final target = await file('JPG/A.jpg', 'modified outside');
+      await c.rescan();
+      c.decide(PickDecision.keep);
+      expect(c.canSort, isFalse);
+      await c.acceptChange(p.join(root, 'A.jpg'));
+      expect(c.canSort, isTrue);
+      await c.organize();
+      expect(c.error, isNull);
+      expect(c.session!.organizedCount, 2);
+      expect(c.canRevert, isFalse);
+      expect(await target.readAsString(), 'modified outside');
+      await target.writeAsString('edited again');
+      await c.rescan();
+      expect(c.session!.acceptedEdits, isEmpty);
+    },
+  );
+
+  test(
+    'local backup recovers missing source metadata and requires review',
+    () async {
+      await pair('A');
+      await pair('B');
+      final preferences = File(p.join(root, '.local', 'last.json'));
+      final first = CullingController(preferences: preferences);
+      await first.openSource(root);
+      first.decide(PickDecision.keep);
+      await first.organize();
+      first.decide(PickDecision.reject);
+      expect(await first.prepareToClose(), isTrue);
+      first.dispose();
+      await Directory(p.join(root, '.拾片选片')).rename(p.join(root, '.lost'));
+      final c = CullingController(preferences: preferences);
+      addTearDown(c.dispose);
+      await c.initialize();
+      expect(c.error, isNull);
+      expect(c.restoredLocal, isTrue);
+      expect(c.session!.organizedCount, 1);
+      expect(c.session!.processed, 2);
+      expect(c.canSort, isFalse);
+      c.decide(PickDecision.reject);
+      expect(c.canSort, isTrue);
+      await c.organize();
+      expect(c.error, isNull);
+      expect(c.session!.organizedCount, 2);
+      await c.prepareToClose();
+    },
+  );
+  test(
+    'reopen avoids reading verified moved contents and detects subsequent changes',
+    () async {
+      if (!Platform.isMacOS) return;
+      for (var i = 0; i < 50; i++) {
+        await pair('sample$i');
+      }
+      final state = await scanCullingFolder(root, CancellationToken());
+      for (final item in state.plan.items) {
+        state.decisions[item.jpg.path] = PickDecision.keep;
+      }
+      final value = await store();
+      final organizer = CullingOrganizer();
+      await organizer.organize(state, value, CancellationToken());
+      final reopened = (await value.load())!;
+      await organizer.recover(reopened, value, CancellationToken());
+      expect(reopened.verifiedByMetadata, 100);
+      final jpg = File(p.join(root, allJpgFolder, 'sample1.jpg'));
+      final original = await jpg.lastModified();
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      await jpg.writeAsString('other');
+      await jpg.setLastModified(original);
+      await organizer.recover(reopened, value, CancellationToken());
+      expect(reopened.problems.keys, [p.join(root, 'sample1.jpg')]);
+      expect(reopened.verifiedByMetadata, 99);
+    },
+  );
+
+  testWidgets(
+    'project health exposes older marks and clear shortcut at minimum size',
+    (tester) async {
+      tester.view.physicalSize = const Size(980, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final c = CullingController();
+      await tester.runAsync(() async {
+        await pair('A', realJpg: true);
+        final state = await scanCullingFolder(root, CancellationToken());
+        state.decisions[state.plan.items.single.jpg.path] = PickDecision.keep;
+        state.digests.clear();
+        state.verifiedChanges.clear();
+        final old = await CullingStore.open(root);
+        await old.save(state);
+        await old.close();
+        await c.openSource(root);
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: Palette.theme,
+          home: CullingHome(controller: c),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(c.kept, 1);
+      expect(c.canSort, isFalse);
+      await tester.tap(find.text('项目检查'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('旧版或备份标记'), findsOneWidget);
+      await tester.tap(find.textContaining('旧版或备份标记'));
+      await tester.pump();
+      // Finish the real file write before advancing the widget's fake clock.
+      await tester.runAsync(c.saveNow);
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.sendKeyEvent(LogicalKeyboardKey.keyU);
+        await c.saveNow();
+      });
+      await tester.pumpAndSettle();
+      expect(c.kept, 0);
+      expect(c.session!.review, isEmpty);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.runAsync(c.prepareToClose);
+      c.dispose();
+    },
+  );
+  test('backup write failure keeps source mark usable', () async {
+    await pair('A');
+    final prefs = File(p.join(root, '.app', 'last.json'));
+    await file('.app/.selection-backups', 'occupied');
+    final c = CullingController(preferences: prefs);
+    await c.openSource(root);
+    expect(c.backupFailed, isTrue);
+    c.decide(PickDecision.keep);
+    expect(await c.prepareToClose(), isTrue);
+    c.dispose();
+    final reopened = CullingController();
+    addTearDown(reopened.dispose);
+    await reopened.openSource(root);
+    expect(reopened.kept, 1);
+  });
   test(
     'scan after sorting appends new pairs once and retains undo history',
     () async {

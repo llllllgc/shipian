@@ -13,3 +13,7 @@ codesign --verify --deep --strict 'build/macos/Build/Products/Release/拾片.app
 mkdir -p dist
 ditto -c -k --sequesterRsrc --keepParent 'build/macos/Build/Products/Release/拾片.app' 'dist/ShiPian-macOS.zip'
 print '已生成 dist/ShiPian-macOS.zip'
+
+if [[ "${1:-}" == --install ]]; then
+  swift tool/install_macos.swift
+fi

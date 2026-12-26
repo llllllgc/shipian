@@ -12,6 +12,7 @@ import 'package:raw_jpg_picker/smart_scan.dart';
 import 'package:raw_jpg_picker/user_settings.dart';
 import 'package:raw_jpg_picker/ui/culling_home.dart';
 import 'package:raw_jpg_picker/ui/palette.dart';
+import 'package:raw_jpg_picker/ui/photo_viewer.dart';
 
 Map<String, dynamic> sample({
   int value = 100,
@@ -49,9 +50,9 @@ class FakePreviews extends PhotoPreviewService {
   }) async => File(entry.path);
 }
 
-CullingController controller() {
+CullingController controller([int count = 3]) {
   final items = List.generate(
-    3,
+    count,
     (i) => MatchItem(
       jpg: PhotoFile(
         path: '/shoot/$i.jpg',
@@ -89,6 +90,198 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(SmartScan.channel, null));
+  test(
+    'screening survives restart and only remeasures changed or corrupt items',
+    () async {
+      final root = await Directory.systemTemp.createTemp('shipian-cache-');
+      addTearDown(() => root.delete(recursive: true));
+      final files = [
+        for (var i = 0; i < 3; i++)
+          await File('${root.path}/$i.jpg').writeAsString('photo'),
+      ];
+      final timestamp = DateTime(2024);
+      await files.first.setLastModified(timestamp);
+      final state = await scanCullingFolder(root.path, CancellationToken());
+      var calls = 0;
+      messenger.setMockMethodCallHandler(SmartScan.channel, (call) async {
+        calls++;
+        return sample(high: .8);
+      });
+      await SmartScan(directory: root).run(state, FakePreviews(), () {});
+      expect(calls, 3);
+      final restored = SmartScan(directory: root);
+      await restored.restore(state, () {});
+      expect(restored.reused, 3);
+      expect(restored.filters['严重过曝'], {0, 1, 2});
+      await files.first.writeAsString('other');
+      await files.first.setLastModified(timestamp);
+      final updated = SmartScan(directory: root);
+      await updated.restore(state, () {});
+      expect(updated.paused, isTrue);
+      expect(updated.reused, 2);
+      expect(updated.filters['待分析'], {0});
+      expect(updated.filters['严重过曝'], {1, 2});
+      expect(updated.results.length, 2);
+      await updated.run(state, FakePreviews(), () {});
+      expect(calls, 4);
+      final record = await Directory(
+        '${root.path}/screening-v1',
+      ).list(recursive: true).firstWhere((e) => e is File);
+      await (record as File).writeAsString('damaged');
+      await SmartScan(directory: root).run(state, FakePreviews(), () {});
+      expect(calls, 5);
+      await updated.clearProject(state);
+      await updated.restore(state, () {});
+      expect(updated.results, isEmpty);
+      expect(updated.reused, 0);
+      expect(await files.first.exists(), isTrue);
+    },
+  );
+
+  test(
+    'failed Vision request stays out of normal results and retries',
+    () async {
+      final c = controller();
+      addTearDown(c.dispose);
+      var count = 0;
+      messenger.setMockMethodCallHandler(
+        SmartScan.channel,
+        (call) async => switch (++count) {
+          1 => sample(faces: -1, opening: null),
+          2 => sample(opening: null),
+          _ => sample(),
+        },
+      );
+      await c.analyzePhotos(FakePreviews());
+      expect(c.smart.filters['分析失败'], {0});
+      expect(c.smart.filters['眼部未判定'], {1});
+      expect(c.smart.filters['未发现异常'], {2});
+      await c.analyzePhotos(FakePreviews());
+      expect(count, 4);
+      expect(c.smart.failed, 0);
+      expect(c.smart.filters['未发现异常'], {0, 2});
+    },
+  );
+  test('cache cleanup enforces age, budget and ownership', () async {
+    final root = await Directory.systemTemp.createTemp('shipian-trim-');
+    addTearDown(() => root.delete(recursive: true));
+    final scan = SmartScan(directory: root);
+    final dir = await Directory(
+      '${root.path}/screening-v1/aa',
+    ).create(recursive: true);
+    final keep = await File('${dir.path}/other').writeAsString('safe');
+    for (final days in [1, 2, 95]) {
+      final f = await File(
+        '${dir.path}/aa${days.toString().padLeft(62, '0')}',
+      ).writeAsString('1234');
+      await f.setLastModified(DateTime.now().subtract(Duration(days: days)));
+    }
+    expect(await scan.cacheBytes(), 12);
+    expect(await scan.trimCache(), 8);
+    expect(await scan.trimCache(budget: 4), 4);
+    await scan.clearAll();
+    expect(await scan.cacheBytes(), 0);
+    expect(await keep.readAsString(), 'safe');
+  });
+  test(
+    '10k synthetic photos support grouping, marking, filtering and undo',
+    () {
+      final c = controller(10000);
+      addTearDown(c.dispose);
+      final data = sample();
+      final results = groupPhotos(List.generate(10000, (i) => metric(i, data)));
+      expect(results.length, 10000);
+      c.select(9999);
+      c.decide(PickDecision.keep);
+      expect(c.kept, 1);
+      c.setFilter('保留');
+      expect(c.visible, [9999]);
+      c.undo();
+      expect(c.kept, 0);
+    },
+  );
+  testWidgets(
+    'grid click followed by X before double-click timeout marks the clicked photo',
+    (tester) async {
+      tester.view.physicalSize = const Size(1960, 1520);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final c = controller();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: Palette.darkTheme,
+          home: CullingHome(controller: c),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyG);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widgetList<PhotoPreview>(
+              find.descendant(
+                of: find.byType(GridView),
+                matching: find.byType(PhotoPreview),
+              ),
+            )
+            .first
+            .thumbnailWidth,
+        greaterThan(160),
+      );
+      await tester.tap(find.text('2.jpg').first);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyX);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(c.session!.decisions, {'/shoot/2.jpg': PickDecision.reject});
+      expect(c.session!.index, 0);
+      await tester.tap(find.text('1.jpg').first);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyP);
+      await tester.pumpAndSettle();
+      expect(c.session!.decisions['/shoot/1.jpg'], PickDecision.keep);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
+  testWidgets(
+    'grid and immersive view share position, marks and escape at minimum size',
+    (tester) async {
+      tester.view.physicalSize = const Size(980, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final c = controller();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: Palette.darkTheme,
+          home: CullingHome(controller: c),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> key(LogicalKeyboardKey k) async {
+        await tester.sendKeyEvent(k);
+        await tester.pumpAndSettle();
+      }
+
+      await key(LogicalKeyboardKey.keyG);
+      expect(find.byType(GridView), findsOneWidget);
+      await key(LogicalKeyboardKey.keyF);
+      expect(find.text('源文件夹'), findsNothing);
+      await key(LogicalKeyboardKey.keyP);
+      expect(c.kept, 1);
+      expect(c.session!.index, 1);
+      await key(LogicalKeyboardKey.escape);
+      expect(find.text('源文件夹'), findsOneWidget);
+      await key(LogicalKeyboardKey.enter);
+      expect(find.byType(GridView), findsNothing);
+      expect(c.session!.index, 1);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      c.dispose();
+    },
+  );
+
   test(
     'group blinks follow location even if the largest face changes, with multiple suspects',
     () {

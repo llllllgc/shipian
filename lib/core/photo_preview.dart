@@ -10,6 +10,33 @@ import 'converter.dart';
 import 'matcher.dart';
 import 'models.dart';
 
+// Bound I/O for large RAW files, including on removable volumes.
+Future<String> previewFingerprint(
+  File file,
+  FileStat stat,
+  CancellationToken token,
+) async {
+  const block = 8192;
+  final input = await file.open();
+  try {
+    final bytes = <int>[];
+    for (final offset
+        in stat.size <= 3 * block
+            ? [0]
+            : [0, (stat.size - block) ~/ 2, stat.size - block]) {
+      token.check();
+      await input.setPosition(offset);
+      final count = stat.size <= 3 * block ? stat.size : block;
+      final chunk = await input.read(count);
+      if (chunk.length != count) throw const FormatException('读取照片不完整');
+      bytes.addAll(chunk);
+    }
+    return '${stat.changed.microsecondsSinceEpoch}|${sha256.convert(bytes)}';
+  } finally {
+    await input.close();
+  }
+}
+
 const rasterPreviewExtensions = {
   '.jpg',
   '.jpeg',
@@ -206,10 +233,11 @@ class PhotoPreviewService {
     final stat = await source.stat();
     final version = fullResolution ? 'raw-detail-v1' : 'raw-preview-v1';
     final format = fullResolution ? ImageFormat.png : ImageFormat.jpg;
+    final fingerprint = await previewFingerprint(source, stat, token);
     final key = sha256
         .convert(
           utf8.encode(
-            '$version|$real|${stat.size}|${stat.modified.microsecondsSinceEpoch}',
+            '$version|$real|${stat.size}|${stat.modified.microsecondsSinceEpoch}|$fingerprint',
           ),
         )
         .toString();
@@ -237,7 +265,8 @@ class PhotoPreviewService {
       );
       token.check();
       final after = await source.stat();
-      if (after.size != stat.size ||
+      if (after.changed != stat.changed ||
+          after.size != stat.size ||
           after.modified != stat.modified ||
           await source.resolveSymbolicLinks() != real) {
         throw const FormatException('图片已变化，请重新打开');

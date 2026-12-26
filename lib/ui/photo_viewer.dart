@@ -16,12 +16,14 @@ class PhotoPreview extends StatefulWidget {
     required this.entry,
     required this.service,
     this.thumbnail = false,
+    this.thumbnailWidth = 160,
     this.analysis,
     this.fit = BoxFit.contain,
   });
   final PreviewEntry entry;
   final PhotoPreviewService service;
   final bool thumbnail;
+  final int thumbnailWidth;
   final PhotoAnalysis? analysis;
   final BoxFit fit;
   @override
@@ -114,7 +116,7 @@ class _PhotoPreviewState extends State<PhotoPreview> {
           fit: widget.fit,
           width: double.infinity,
           height: double.infinity,
-          cacheWidth: widget.thumbnail ? 160 : 2560,
+          cacheWidth: widget.thumbnail ? widget.thumbnailWidth : 2560,
           frameBuilder: (_, child, frame, sync) =>
               sync || frame != null ? child : loading,
           errorBuilder: (_, error, trace) => failed('无法预览此图片'),

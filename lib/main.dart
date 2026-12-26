@@ -5,12 +5,13 @@ import 'dart:async';
 import 'app_controller.dart';
 import 'culling_controller.dart';
 import 'core/task_store.dart';
+import 'core/integrity.dart';
 import 'platform/folder_access.dart';
 import 'platform/desktop_lifecycle.dart';
 import 'user_settings.dart';
 import 'ui/user_settings.dart';
 import 'package:flutter/services.dart';
-import 'dart:io' show Platform;
+import 'dart:io' show FileSystemException, Platform;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -21,6 +22,16 @@ Future<void> main() async {
   final culling = await CullingController.open();
   final settings = await UserSettingsController.open();
   if (Platform.isMacOS) {
+    nativePhotoDigest = (path) async {
+      try {
+        return await const MethodChannel(
+              'shipian/digest',
+            ).invokeMethod<String>('sha256', path) ??
+            '';
+      } on PlatformException catch (e) {
+        throw FileSystemException(e.message ?? '无法读取原片', path);
+      }
+    };
     void updateWindow() {
       unawaited(
         _RawPickerAppState.settingsChannel.invokeMethod<void>(

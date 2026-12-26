@@ -24,13 +24,15 @@ class CullingController extends ChangeNotifier {
   final FolderAccess? folderAccess;
   CullingSession? session;
   CullingStore? _store;
+  bool get backupFailed => _store?.backupFailed ?? false;
+  bool get restoredLocal => _store?.restoredLocal ?? false;
   CancellationToken? _token;
   Future<void>? _operation;
   Future<void> Function()? closePreviews;
   final _undo = <Map<int, PickDecision?>>[];
   bool busy = false, sorting = false, reverting = false, _disposed = false;
   String? error, bookmark;
-  final smart = SmartScan();
+  late final smart = SmartScan(directory: preferences?.parent);
   // Called while the view is rebuilding after a preferences change.
   void applyScreening(ScreeningOptions options) {
     final active = smart.filters.containsKey(filter);
@@ -117,6 +119,7 @@ class CullingController extends ChangeNotifier {
       _ready.remove(path);
     }
     if (_visibleFilter != '全部' && _visibleFilter != '待整理') _visible = null;
+    if (state.review.remove(path)) _needsSnapshot = true;
     _pendingMarks[index] = value;
   }
 
@@ -137,6 +140,7 @@ class CullingController extends ChangeNotifier {
       session != null &&
       !session!.undoing &&
       !session!.continuingOrganization &&
+      !session!.affected(session!.plan.items[index]) &&
       !session!.isLocked(session!.plan.items[index]);
   bool get canUndo =>
       !busy &&
@@ -148,9 +152,13 @@ class CullingController extends ChangeNotifier {
       !busy &&
       session != null &&
       !session!.undoing &&
+      !session!.blocked &&
       (session!.continuingOrganization || _ready.isNotEmpty);
   bool get canRevert =>
-      !busy && session != null && (session!.finished || session!.undoing);
+      !busy &&
+      session != null &&
+      session!.problems.isEmpty &&
+      (session!.finished || session!.undoing);
   MatchItem? get current =>
       session == null ? null : session!.plan.items[session!.index];
   List<int> get visible {
@@ -222,12 +230,20 @@ class CullingController extends ChangeNotifier {
       }
       await saveNow();
       final grant = await folderAccess?.remember(root);
-      final nextStore = await CullingStore.open(root);
+      final nextStore = await CullingStore.open(
+        root,
+        backupRoot: preferences?.parent,
+      );
       try {
+        final saved = await nextStore.load();
         final next =
-            await nextStore.load() ?? await scanCullingFolder(root, token);
+            saved ??
+            await scanCullingFolder(root, token, onScan: _scanProgress);
         await CullingOrganizer().recover(next, nextStore, token);
         next.includeIndependentRaws();
+        if (saved != null) {
+          await CullingOrganizer().inspectPending(next, token);
+        }
         await nextStore.save(next);
         await _store?.close();
         _store = nextStore;
@@ -243,63 +259,66 @@ class CullingController extends ChangeNotifier {
     });
   }
 
+  void _scanProgress(int count) {
+    completed = count;
+    if (count == 1 || count % 10 == 0) _emit();
+  }
+
+  String? refreshSummary;
   Future<void> rescan() async {
-    if (busy ||
-        session == null ||
-        session!.continuingOrganization ||
-        session!.undoing) {
-      return;
-    }
+    if (busy || session == null) return;
+    refreshSummary = null;
     await _run(false, (token) async {
       final old = session!;
       await saveNow();
-      final next = await scanCullingFolder(
-        old.root,
-        token,
-        appendTo: old.started ? old : null,
-      );
-      if (identical(next, old)) return;
-      if (old.started) {
-        await _store!.save(next);
-        session = next;
-        filter = '待整理';
-        return;
+      final organizer = CullingOrganizer();
+      final snapshot = (await _store!.load())!;
+      await organizer.recover(snapshot, _store!, token);
+      if (snapshot.problems.containsValue('原路径被占用')) {
+        session = snapshot;
+        throw const FormatException('已整理照片的原路径被占用，请将新增照片放入其他子文件夹后再刷新');
       }
-      final byPath = {for (final item in old.plan.items) item.jpg.path: item};
-      final selected = current!.jpg.path;
-      final items = next.plan.items.toList();
-      next.batchId = old.batchId;
-      for (var i = 0; i < next.plan.items.length; i++) {
-        final item = next.plan.items[i];
-        if (item.jpg.path == selected) next.index = i;
-        final previous = byPath[item.jpg.path];
-        if (previous == null ||
-            previous.jpg.size != item.jpg.size ||
-            previous.jpg.modifiedMicros != item.jpg.modifiedMicros) {
-          continue;
-        }
-        if (old.decisions.containsKey(item.jpg.path)) {
-          next.decisions[item.jpg.path] = old.decisions[item.jpg.path]!;
-        }
-        if (old.skippedRaw.contains(item.jpg.path)) {
-          next.skippedRaw.add(item.jpg.path);
-        }
-        if (previous.chosenPath != null &&
-            item.candidates.any((r) => r.path == previous.chosenPath)) {
-          items[i] = item.choose(previous.chosenPath);
-        }
-      }
-      next.plan = MatchPlan(
-        jpgRoot: next.root,
-        rawRoot: next.root,
-        items: items,
-        rawCount: next.raws.length,
-      );
+      final next = snapshot.continuingOrganization || snapshot.undoing
+          ? snapshot
+          : await scanCullingFolder(
+              snapshot.root,
+              token,
+              appendTo: snapshot,
+              onScan: _scanProgress,
+            );
+      final paths = {for (final item in old.plan.items) item.jpg.path};
+      final added = next.plan.items
+          .where((i) => !paths.contains(i.jpg.path))
+          .length;
+      final reset = old.decisions.keys
+          .where((k) => !next.decisions.containsKey(k))
+          .length;
       await _store!.save(next);
       session = next;
+      refreshSummary =
+          '新增 $added 张，$reset 张需重新标记，${next.problems.length} 个文件异常';
       _undo.clear();
       _visible = null;
-      if (positionOf(next.index) < 0) filter = '全部';
+      filter = next.started && next.waitingCount > 0 ? '待整理' : '全部';
+    });
+  }
+
+  Future<void> locate(String path, File source) async {
+    if (busy || session == null) return;
+    await _run(false, (token) async {
+      await CullingOrganizer().locate(session!, path, source, token);
+    });
+    if (error == null) await rescan();
+  }
+
+  Future<void> acceptChange(String path) async {
+    final state = session;
+    if (state == null || busy) return;
+    final actual = state.changedDigests[path];
+    if (actual == null) return;
+    await _run(false, (token) async {
+      state.acceptedEdits[path] = actual;
+      await saveNow();
     });
   }
 
@@ -525,28 +544,40 @@ class CullingController extends ChangeNotifier {
   }
 
   void _scheduleSave() {
+    if (_pendingMarks.isNotEmpty && _store != null) {
+      _saveTimer?.cancel();
+      unawaited(_flushEdits());
+      return;
+    }
     if (_saveTimer?.isActive ?? false) return;
-    _saveTimer = Timer(const Duration(milliseconds: 100), () async {
-      try {
-        if (_needsSnapshot || _store == null) {
-          await saveNow();
-        } else {
-          final write = _store!.saveEdits(session!.index, _pendingMarks);
-          _pendingMarks.clear();
-          await write;
-        }
-      } catch (e) {
-        _needsSnapshot = true;
-        error = '选片未保存：${_describe(e)}';
-        _emit();
+    _saveTimer = Timer(const Duration(milliseconds: 100), _flushEdits);
+  }
+
+  Future<void> _flushEdits() async {
+    final active = session;
+    try {
+      if (_needsSnapshot || _store == null) {
+        await saveNow();
+      } else {
+        final write = _store!.saveEdits(session!.index, _pendingMarks);
+        _pendingMarks.clear();
+        await write;
       }
-    });
+    } catch (e) {
+      if (_disposed || active != session) return;
+      _needsSnapshot = true;
+      error = '选片未保存：${_describe(e)}';
+      _emit();
+    }
   }
 
   Future<void> saveNow() async {
     _saveTimer?.cancel();
     if (session != null) {
-      _store ??= await CullingStore.open(session!.root);
+      _store ??= await CullingStore.open(
+        session!.root,
+        backupRoot: preferences?.parent,
+      );
       _pendingMarks.clear();
       _needsSnapshot = false;
       try {
@@ -601,6 +632,12 @@ class CullingController extends ChangeNotifier {
       _operation = null;
       done.complete();
       _emit();
+      if (!_disposed &&
+          session != null &&
+          Platform.isMacOS &&
+          !token.cancelled) {
+        unawaited(smart.restore(session!, _emit));
+      }
     }
   }
 

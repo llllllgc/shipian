@@ -10,6 +10,7 @@ import '../core/converter.dart';
 import '../core/photo_preview.dart';
 import 'conversion_dialog.dart';
 import 'culling_dialogs.dart';
+import 'culling_grid.dart';
 import 'palette.dart';
 import 'photo_viewer.dart';
 import 'workbench.dart';
@@ -41,6 +42,23 @@ class _CullingHomeState extends State<CullingHome> {
   late final archive = widget.legacyController ?? PickerController();
   bool archiveMode = false, archiveLoaded = false;
   bool rawView = false, picking = false;
+  bool grid = false, immersive = false, expandedChecks = true;
+  double gridExtent = 150;
+  int gridColumns = 1;
+  void toggleGrid() {
+    if (model.busy || picking || model.session == null) return;
+    setState(() {
+      referenceIndex = null;
+      grid = !grid;
+    });
+  }
+
+  void toggleImmersive() {
+    if (model.session != null && !picking && !model.busy) {
+      setState(() => immersive = !immersive);
+    }
+  }
+
   int? referenceIndex;
   PreviewEntry? get reference {
     final state = model.session;
@@ -67,8 +85,18 @@ class _CullingHomeState extends State<CullingHome> {
     model.closePreviews = previews.cancelPending;
   }
 
+  CullingSession? _shownSession;
   void changed() {
     if (!mounted) return;
+    if (_shownSession != model.session) {
+      if (_shownSession != null) {
+        // FileImage uses the path as a cache key, even after a replacement.
+        imageCache.clear();
+        imageCache.clearLiveImages();
+      }
+      _shownSession = model.session;
+    }
+    if (model.busy) immersive = false;
     if (model.busy || reference == null) referenceIndex = null;
     setState(() {});
   }
@@ -86,7 +114,10 @@ class _CullingHomeState extends State<CullingHome> {
     if (referenceIndex != null) {
       setState(() => referenceIndex = null);
     } else if (model.current != null && model.visible.length > 1) {
-      setState(() => referenceIndex = model.session!.index);
+      setState(() {
+        grid = false;
+        referenceIndex = model.session!.index;
+      });
       browse(1);
     }
   }
@@ -186,14 +217,143 @@ class _CullingHomeState extends State<CullingHome> {
     }
   }
 
+  Future<void> projectHealth() async {
+    final state = model.session;
+    if (state == null || model.busy || picking) return;
+    final rows = {
+      ...state.problems,
+      for (final key in state.review)
+        if (!state.problems.containsKey(key)) key: '旧版或备份标记，请查看后重新标记',
+    };
+    final paths = rows.keys.toList();
+    setState(() => picking = true);
+    try {
+      final result = await showDialog<(String, String)>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('项目检查'),
+          content: SizedBox(
+            width: 520,
+            height: 330,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (model.backupFailed) const Text('本机备份写入失败，请检查可用空间。'),
+                if (model.restoredLocal) const Text('已从本机备份恢复。'),
+                if (state.problems.isNotEmpty)
+                  const Text('异常文件已锁定，其他照片可继续选片。恢复原件后刷新项目才能撤回整理。'),
+                if (state.review.isNotEmpty)
+                  const Text('旧标记已保留。请逐张查看并按 P 或 X 确认，也可按 U 清除。'),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: paths.length,
+                    itemBuilder: (context, i) {
+                      final key = paths[i];
+                      final relative =
+                          state.moved[key]?.destination ??
+                          p.relative(key, from: state.root);
+                      final accepted = state.acceptedEdits.containsKey(key);
+                      return ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(relative),
+                        subtitle: Text(
+                          accepted ? '已确认外部修改 · 不可撤回' : rows[key]!,
+                        ),
+                        onTap: () => Navigator.pop(dialog, ('view', key)),
+                        trailing:
+                            state.changedDigests.containsKey(key) && !accepted
+                            ? TextButton(
+                                onPressed: () =>
+                                    Navigator.pop(dialog, ('accept', key)),
+                                child: const Text('确认修改…'),
+                              )
+                            : rows[key] == '文件缺失' &&
+                                  (state.digests.containsKey(key) ||
+                                      state.moved.containsKey(key))
+                            ? TextButton(
+                                onPressed: () =>
+                                    Navigator.pop(dialog, ('locate', key)),
+                                child: const Text('找回…'),
+                              )
+                            : null,
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('关闭'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, ('refresh', '')),
+              child: const Text('刷新项目'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || result == null || state != model.session) return;
+      final (action, key) = result;
+      if (action == 'view') {
+        final index = state.plan.items.indexWhere(
+          (i) => i.jpg.path == key || i.candidates.any((r) => r.path == key),
+        );
+        if (index >= 0) {
+          setState(() {
+            grid = false;
+            referenceIndex = null;
+            rawView = state.plan.items[index].jpg.path != key;
+          });
+          model.select(index, reveal: true);
+        }
+      } else if (action == 'refresh') {
+        await model.rescan();
+      } else if (action == 'locate') {
+        final file = await openFile(confirmButtonText: '校验并复制回原位');
+        if (file != null && mounted && state == model.session) {
+          await model.locate(key, File(file.path));
+          if (mounted && model.error == null) message('内容一致，已复制回原位，所选文件仍保留。');
+        }
+      } else if (action == 'accept') {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: const Text('保留外部修改？'),
+            content: Text(
+              '${state.moved[key]?.destination} 已在拾片外修改。确认后可继续整理其他照片。为保护该文件，恢复原件前仍不能撤回全部整理。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('确认修改'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed == true && mounted && state == model.session) {
+          await model.acceptChange(key);
+        }
+      }
+    } catch (error) {
+      if (mounted) message('项目检查未完成，$error');
+    } finally {
+      if (mounted) setState(() => picking = false);
+    }
+  }
+
   Future<void> tool(String action) async {
     if (picking || model.busy) return;
     if (action == 'refresh') {
-      final old = model.session!;
       await model.rescan();
-      if (mounted && old.started && model.error == null) {
-        final added = model.session!.plan.items.length - old.plan.items.length;
-        message(added == 0 ? '没有发现新增照片' : '已追加 $added 张照片');
+      if (mounted && model.error == null && model.refreshSummary != null) {
+        message(model.refreshSummary!);
       }
       return;
     }
@@ -423,11 +583,17 @@ class _CullingHomeState extends State<CullingHome> {
             SingleActivator(LogicalKeyboardKey.digit1): _CullAction('keep'),
             SingleActivator(LogicalKeyboardKey.keyP): _CullAction('keep'),
             SingleActivator(LogicalKeyboardKey.digit2): _CullAction('reject'),
+            SingleActivator(LogicalKeyboardKey.keyU): _CullAction('clear'),
             SingleActivator(LogicalKeyboardKey.keyX): _CullAction('reject'),
             SingleActivator(LogicalKeyboardKey.arrowLeft): _CullAction(
               'previous',
             ),
             SingleActivator(LogicalKeyboardKey.arrowRight): _CullAction('next'),
+            SingleActivator(LogicalKeyboardKey.arrowUp): _CullAction('up'),
+            SingleActivator(LogicalKeyboardKey.arrowDown): _CullAction('down'),
+            SingleActivator(LogicalKeyboardKey.keyG): _CullAction('grid'),
+            SingleActivator(LogicalKeyboardKey.keyF): _CullAction('immersive'),
+            SingleActivator(LogicalKeyboardKey.enter): _CullAction('open'),
             SingleActivator(LogicalKeyboardKey.keyC): _CullAction('compare'),
             SingleActivator(LogicalKeyboardKey.escape): _CullAction(
               'stopCompare',
@@ -448,14 +614,35 @@ class _CullingHomeState extends State<CullingHome> {
                       decide(PickDecision.keep);
                     case 'reject':
                       decide(PickDecision.reject);
+                    case 'clear':
+                      if (model.session != null &&
+                          model.positionOf(model.session!.index) >= 0) {
+                        model.decide(null);
+                      }
                     case 'previous':
                       browse(-1);
                     case 'next':
                       browse(1);
                     case 'compare':
                       compare();
+                    case 'up':
+                      if (grid) browse(-gridColumns);
+                    case 'down':
+                      if (grid) browse(gridColumns);
+                    case 'grid':
+                      toggleGrid();
+                    case 'immersive':
+                      toggleImmersive();
+                    case 'open':
+                      if (grid) toggleGrid();
                     case 'stopCompare':
-                      setState(() => referenceIndex = null);
+                      if (referenceIndex != null) {
+                        setState(() => referenceIndex = null);
+                      } else if (immersive) {
+                        toggleImmersive();
+                      } else if (grid) {
+                        toggleGrid();
+                      }
                     case 'undo':
                       model.undo();
                   }
@@ -466,6 +653,71 @@ class _CullingHomeState extends State<CullingHome> {
             child: Focus(autofocus: true, child: _workspace()),
           ),
         );
+
+  Future<void> clearScreening() async {
+    final state = model.session;
+    if (state == null || model.smart.running || picking || model.busy) return;
+    setState(() => picking = true);
+    try {
+      final bytes = await model.smart.cacheBytes();
+      if (!mounted || state != model.session) return;
+      final all = await showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('管理初筛缓存'),
+          content: Text(
+            '全部项目共 ${(bytes / 1048576).toStringAsFixed(2)} MB。最多保留 90 天，分析后清理至 256 MB 以内。清除后需重新分析，原片和选片标记不受影响。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('清除全部项目…'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('清除当前项目'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || all == null || state != model.session) return;
+      if (all) {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: const Text('清除所有项目的初筛缓存？'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('确认清除全部'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted || confirmed != true || state != model.session) return;
+      }
+      referenceIndex = null;
+      if (model.smart.filters.containsKey(model.filter)) model.setFilter('全部');
+      if (all) {
+        await model.smart.clearAll();
+      } else {
+        await model.smart.clearProject(state);
+      }
+      if (mounted) message(all ? '已清除全部初筛缓存' : '已清除当前项目的初筛缓存');
+    } on FileSystemException {
+      if (mounted) message('部分初筛缓存未能清除，请检查目录权限');
+    } finally {
+      if (mounted) setState(() => picking = false);
+    }
+  }
 
   Future<void> confirmReview() async {
     final indices = model.undecidedReview;
@@ -516,10 +768,36 @@ class _CullingHomeState extends State<CullingHome> {
     final smart = model.smart;
     final onlyGroups = smart.options.enabled.isEmpty;
     return WorkspaceFrame(
+      hideSidebar: immersive,
       mode: WorkspaceMode.culling,
       onSwitch: enabled ? () => tool('archive') : null,
       title: state == null ? '选片整理' : p.basename(state.root),
       toolbar: [
+        if (state != null) ...[
+          if (grid)
+            SizedBox(
+              width: 96,
+              child: Slider(
+                value: gridExtent,
+                min: 100,
+                max: 230,
+                divisions: 13,
+                label: '缩略图大小',
+                onChanged: (value) => setState(() => gridExtent = value),
+              ),
+            ),
+          IconButton(
+            tooltip: grid ? '单张预览（G）' : '网格浏览（G）',
+            onPressed: enabled ? toggleGrid : null,
+            icon: Icon(grid ? Icons.crop_original : Icons.grid_view_rounded),
+          ),
+          IconButton(
+            tooltip: immersive ? '退出沉浸（F）' : '沉浸选片（F）',
+            onPressed: enabled ? toggleImmersive : null,
+            icon: Icon(immersive ? Icons.fullscreen_exit : Icons.fullscreen),
+          ),
+          const SizedBox(width: 8),
+        ],
         if (Platform.isMacOS && state != null && referenceEntry == null) ...[
           Tooltip(
             message: smart.running
@@ -534,7 +812,9 @@ class _CullingHomeState extends State<CullingHome> {
               ),
               label: Text(
                 smart.running
-                    ? '暂停 ${smart.processed}/$total'
+                    ? smart.restoring
+                          ? '恢复初筛 ${smart.processed}/$total'
+                          : '暂停 ${smart.processed}/$total'
                     : smart.paused
                     ? '继续分析'
                     : smart.error != null || smart.failed > 0
@@ -551,6 +831,7 @@ class _CullingHomeState extends State<CullingHome> {
                   ? model.pauseAnalysis
                   : () {
                       if (smart.results.isNotEmpty &&
+                          !smart.paused &&
                           smart.failed == 0 &&
                           smart.error == null) {
                         model.setFilter(onlyGroups ? '相似照片' : '待复核');
@@ -567,7 +848,9 @@ class _CullingHomeState extends State<CullingHome> {
             ),
           const SizedBox(width: 12),
         ],
-        if (referenceEntry != null && model.canDecide) ...[
+        if ((referenceEntry != null || immersive) &&
+            position >= 0 &&
+            model.canDecide) ...[
           TextButton.icon(
             onPressed: enabled ? () => decide(PickDecision.keep) : null,
             icon: const Icon(Icons.check, size: 17),
@@ -598,6 +881,22 @@ class _CullingHomeState extends State<CullingHome> {
           ),
           if (state != null) ...[
             const SizedBox(height: 16),
+            if (state.problems.isNotEmpty ||
+                state.review.isNotEmpty ||
+                model.backupFailed ||
+                model.restoredLocal)
+              SidebarRow(
+                label: '项目检查',
+                icon: Icons.info_outline,
+                detail: model.backupFailed
+                    ? '本机备份未完成'
+                    : state.problems.isNotEmpty
+                    ? '${state.problems.length} 个异常文件'
+                    : state.review.isNotEmpty
+                    ? '${state.review.length} 张待核对'
+                    : '已恢复本机备份',
+                onTap: enabled ? projectHealth : null,
+              ),
             const SidebarHeading('照片'),
             for (final (label, icon, count) in [
               ('全部', Icons.grid_view_outlined, total),
@@ -619,38 +918,75 @@ class _CullingHomeState extends State<CullingHome> {
                       }
                     : null,
               ),
-            if (smart.results.isNotEmpty || smart.error != null) ...[
+            if (smart.directory != null ||
+                smart.results.isNotEmpty ||
+                smart.paused ||
+                smart.error != null) ...[
               const SizedBox(height: 12),
-              const SidebarHeading('智能初筛'),
-              if (smart.error != null)
-                Text(
-                  smart.error!,
-                  style: TextStyle(fontSize: 12, color: context.palette.red),
+              InkWell(
+                onTap: () => setState(() => expandedChecks = !expandedChecks),
+                child: Row(
+                  children: [
+                    const Expanded(child: SidebarHeading('智能初筛')),
+                    IconButton(
+                      tooltip: '管理初筛缓存',
+                      onPressed: enabled && !smart.running
+                          ? clearScreening
+                          : null,
+                      icon: const Icon(Icons.delete_sweep_outlined, size: 15),
+                    ),
+                    Icon(
+                      expandedChecks ? Icons.expand_less : Icons.expand_more,
+                      size: 16,
+                      color: context.palette.muted,
+                    ),
+                  ],
                 ),
-              for (final entry in smart.filters.entries)
-                SidebarRow(
-                  label: entry.key,
-                  count: entry.value.length,
-                  selected: model.filter == entry.key,
-                  icon: switch (entry.key) {
-                    '待复核' => Icons.fact_check_outlined,
-                    '未发现异常' => Icons.check_circle_outline,
-                    '单人闭眼' => Icons.visibility_off_outlined,
-                    '合照闭眼' => Icons.groups_outlined,
-                    '疑似虚焦' => Icons.blur_on,
-                    '严重过曝' => Icons.wb_sunny_outlined,
-                    '严重欠曝' => Icons.dark_mode_outlined,
-                    '相似照片' => Icons.collections_outlined,
-                    '当前组' => Icons.filter_frames_outlined,
-                    _ => Icons.info_outline,
-                  },
-                  onTap: enabled
-                      ? () {
-                          referenceIndex = null;
-                          model.setFilter(entry.key);
-                        }
-                      : null,
-                ),
+              ),
+              if (expandedChecks) ...[
+                if (smart.filters.containsKey('待分析'))
+                  const Text('分组为暂时结果，继续分析后更新。'),
+                if (smart.reused > 0)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 0, 0, 6),
+                    child: Text(
+                      '已复用 ${smart.reused} 张',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: context.palette.muted,
+                      ),
+                    ),
+                  ),
+                if (smart.error != null)
+                  Text(
+                    smart.error!,
+                    style: TextStyle(fontSize: 12, color: context.palette.red),
+                  ),
+                for (final entry in smart.filters.entries)
+                  SidebarRow(
+                    label: entry.key,
+                    count: entry.value.length,
+                    selected: model.filter == entry.key,
+                    icon: switch (entry.key) {
+                      '待复核' => Icons.fact_check_outlined,
+                      '未发现异常' => Icons.check_circle_outline,
+                      '单人闭眼' => Icons.visibility_off_outlined,
+                      '合照闭眼' => Icons.groups_outlined,
+                      '疑似虚焦' => Icons.blur_on,
+                      '严重过曝' => Icons.wb_sunny_outlined,
+                      '严重欠曝' => Icons.dark_mode_outlined,
+                      '相似照片' => Icons.collections_outlined,
+                      '当前组' => Icons.filter_frames_outlined,
+                      _ => Icons.info_outline,
+                    },
+                    onTap: enabled
+                        ? () {
+                            referenceIndex = null;
+                            model.setFilter(entry.key);
+                          }
+                        : null,
+                  ),
+              ],
             ],
             if (issueCount > 0)
               SidebarRow(
@@ -674,9 +1010,9 @@ class _CullingHomeState extends State<CullingHome> {
             icon: Icons.transform,
             onTap: enabled ? () => tool('convert') : null,
           ),
-          if (state != null && !state.continuingOrganization && !state.undoing)
+          if (state != null)
             SidebarRow(
-              label: state.started ? '扫描新增' : '重新扫描',
+              label: '刷新项目',
               icon: Icons.refresh,
               onTap: enabled ? () => tool('refresh') : null,
             ),
@@ -693,7 +1029,24 @@ class _CullingHomeState extends State<CullingHome> {
             ),
       content: state == null
           ? model.busy
-                ? const Center(child: CircularProgressIndicator())
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const CircularProgressIndicator(),
+                        const SizedBox(height: 12),
+                        Text(
+                          model.completed > 0
+                              ? '正在核对第 ${model.completed} 个文件'
+                              : '正在读取项目…',
+                        ),
+                        TextButton(
+                          onPressed: model.cancel,
+                          child: const Text('取消'),
+                        ),
+                      ],
+                    ),
+                  )
                 : WorkspaceEmpty(
                     title: '打开照片文件夹',
                     hint: '选择存放 JPG / RAW 的文件夹，开始逐张选片。',
@@ -704,6 +1057,7 @@ class _CullingHomeState extends State<CullingHome> {
                     ),
                   )
           : Row(
+              key: ObjectKey(state),
               children: [
                 Expanded(
                   child: position < 0
@@ -716,6 +1070,17 @@ class _CullingHomeState extends State<CullingHome> {
                             onPressed: () => model.setFilter('全部'),
                             child: const Text('显示全部'),
                           ),
+                        )
+                      : grid
+                      ? CullingGrid(
+                          onColumns: (count) => gridColumns = count,
+                          model: model,
+                          service: previews,
+                          position: position,
+                          enabled: enabled,
+                          open: toggleGrid,
+                          extent: gridExtent,
+                          raw: rawView,
                         )
                       : Column(
                           children: [
@@ -743,47 +1108,48 @@ class _CullingHomeState extends State<CullingHome> {
                                 onExpand: enabled ? showLarge : null,
                               ),
                             ),
-                            Filmstrip(
-                              position: position,
-                              count: visible.length,
-                              prefetchAt: (i) {
-                                final photo = state.plan.items[visible[i]];
-                                final source = rawView
-                                    ? state.rawFor(photo) ?? photo.jpg
-                                    : photo.jpg;
-                                return PreviewEntry(state.pathFor(source));
-                              },
-                              service: previews,
-                              entryAt: (i) {
-                                final jpg = state.plan.items[visible[i]].jpg;
-                                return PreviewEntry(
-                                  state.pathFor(jpg),
-                                  label: jpg.relativePath,
-                                );
-                              },
-                              onSelect: enabled
-                                  ? (i) => model.select(visible[i])
-                                  : null,
-                              reviewAt: (i) =>
-                                  smart
-                                      .results[visible[i]]
-                                      ?.warnings
-                                      .isNotEmpty ??
-                                  false,
-                              markAt: (i) => switch (state.decisions[state
-                                  .plan
-                                  .items[visible[i]]
-                                  .jpg
-                                  .path]) {
-                                PickDecision.keep => Icons.check,
-                                PickDecision.reject => Icons.close,
-                                null => null,
-                              },
-                            ),
+                            if (!immersive)
+                              Filmstrip(
+                                position: position,
+                                count: visible.length,
+                                prefetchAt: (i) {
+                                  final photo = state.plan.items[visible[i]];
+                                  final source = rawView
+                                      ? state.rawFor(photo) ?? photo.jpg
+                                      : photo.jpg;
+                                  return PreviewEntry(state.pathFor(source));
+                                },
+                                service: previews,
+                                entryAt: (i) {
+                                  final jpg = state.plan.items[visible[i]].jpg;
+                                  return PreviewEntry(
+                                    state.pathFor(jpg),
+                                    label: jpg.relativePath,
+                                  );
+                                },
+                                onSelect: enabled
+                                    ? (i) => model.select(visible[i])
+                                    : null,
+                                reviewAt: (i) =>
+                                    smart
+                                        .results[visible[i]]
+                                        ?.warnings
+                                        .isNotEmpty ??
+                                    false,
+                                markAt: (i) => switch (state.decisions[state
+                                    .plan
+                                    .items[visible[i]]
+                                    .jpg
+                                    .path]) {
+                                  PickDecision.keep => Icons.check,
+                                  PickDecision.reject => Icons.close,
+                                  null => null,
+                                },
+                              ),
                           ],
                         ),
                 ),
-                if (referenceEntry == null) ...[
+                if (!immersive && referenceEntry == null) ...[
                   const VerticalDivider(width: 1),
                   SizedBox(
                     width: MediaQuery.sizeOf(context).width < 1150 ? 204 : 244,
@@ -846,6 +1212,8 @@ class _CullingHomeState extends State<CullingHome> {
                       const SizedBox(height: 16),
                       const Divider(),
                       const SizedBox(height: 16),
+                      if (state.review.contains(item.jpg.path))
+                        const Text('旧标记待核对 · P / X 确认，U 清除'),
                       Text(
                         locked
                             ? (state.finished ? '已整理' : '整理已锁定')
@@ -953,6 +1321,9 @@ class _CullingHomeState extends State<CullingHome> {
                       const SizedBox(height: 12),
                       const Divider(),
                       const SizedBox(height: 6),
+                      if (model.smart.filters['分析失败']?.contains(state.index) ==
+                          true)
+                        const Text('分析失败，请重试或手动检查'),
                       if (model.smart.results[state.index]
                           case final result?) ...[
                         if (result.warnings.isNotEmpty) ...[
@@ -1049,10 +1420,11 @@ class _CullingHomeState extends State<CullingHome> {
                         const SizedBox(height: 8),
                         const Divider(),
                       ],
-                      PhotoAnalysisPanel(
-                        analysis: analysis,
-                        raw: PreviewEntry(displayed.path).isRaw,
-                      ),
+                      if (!grid)
+                        PhotoAnalysisPanel(
+                          analysis: analysis,
+                          raw: PreviewEntry(displayed.path).isRaw,
+                        ),
                     ],
                   ],
                 ),
@@ -1069,6 +1441,8 @@ class _CullingHomeState extends State<CullingHome> {
                     ? '撤回 ${model.completed} / ${model.total}'
                     : model.sorting
                     ? '整理 ${model.completed} / ${model.total}'
+                    : model.completed > 0
+                    ? '正在核对第 ${model.completed} 个文件'
                     : '读取中…',
                 style: const TextStyle(fontSize: 12),
               ),

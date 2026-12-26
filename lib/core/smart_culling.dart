@@ -291,6 +291,11 @@ class SmartResult {
     groupEyesEnabled =
         m.faces > 1 && enabled.contains(ScreeningIssue.groupEyes);
     if (groupEyesEnabled) assessGroup(level);
+    if (m.faces == 1 &&
+        m.opening == null &&
+        enabled.contains(ScreeningIssue.eyes)) {
+      unknownFaces = 1;
+    }
     if (enabled.contains(ScreeningIssue.blur) &&
         best >= 6 &&
         m.sharp < best * level.focusRatio) {
